@@ -132,7 +132,7 @@ void FrameWriter::work()
         std::string error;
         bool done = false;
         try {
-            done = encode_(job, encoded, error) && write_(job.name, encoded, error);
+            done = encode_(job, encoded, error) && write_(job, encoded, error);
             if (!done && error.empty()) error = job.name + ": frame not written";
         } catch (const std::exception& exception) {
             error = job.name + ": " + exception.what();

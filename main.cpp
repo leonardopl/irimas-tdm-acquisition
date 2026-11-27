@@ -1173,8 +1173,19 @@ struct AcquisitionFrameIO {
                     error = acquisition_protocol::diagnosticWord(target->path() + "/" + job.name) + ": " + error;
                     return false;
                 },
-                [target](const string& name, const vector<unsigned char>& bytes, string& error) {
-                    return target->create(name, bytes.data(), bytes.size(), error);
+                [target](const FrameJob& job, const vector<unsigned char>& bytes, string& error) {
+                    if (!target->create(job.name, bytes.data(), bytes.size(), error))
+                        return false;
+                    // The file's times are the moment the frame left the camera buffer, as a PGM frame's are: the
+                    // qwlsi-gui app and research tools read frame times from them. Without this they would be the
+                    // end of the encode, late and out of index order between the workers.
+                    const struct timespec times[2] = {job.time, job.time};
+                    if (utimensat(target->fd(), job.name.c_str(), times, AT_SYMLINK_NOFOLLOW) == 0)
+                        return true;
+                    const int code = errno;
+                    error = acquisition_protocol::diagnosticWord(target->path() + "/" + job.name) +
+                            ": cannot set the frame time: " + strerror(code);
+                    return false;
                 }, frame_writer_nice));
         }
         ArvDevice* device = arv_camera_get_device(camera);
@@ -1273,6 +1284,7 @@ struct AcquisitionFrameIO {
             if (data && data_size >= bytes) {
                 const unsigned char* pixels = static_cast<const unsigned char*>(data);
                 job.pixels.assign(pixels, pixels + bytes);
+                clock_gettime(CLOCK_REALTIME, &job.time); // The frame's file time: before any wait on a full queue.
                 if (writer->submit(std::move(job)))
                     return true;
                 if (output_error.empty()) output_error = writer->first_error();

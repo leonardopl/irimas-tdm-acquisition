@@ -184,6 +184,14 @@ writes. `include/frame_jxl.h` holds the encoder and a small decoder and is copie
 byte-identical into the qwlsi-gui repository (its `tools/check_frame_timing_sync.sh`
 compares them): change both together.
 
+A JPEG XL frame's modification time (and access time) is the wall-clock time the
+frame left the camera buffer, taken in the frame loop before any wait on a full
+queue and set on the file after the write; it is not the time a writer thread
+finished it. It therefore means what a PGM frame's does, and increases with the
+frame index: the qwlsi-gui application's phase-scale drift model and research
+tools read frame times from it, and the application's compress and restore keep
+these times. A frame whose time cannot be set fails like a failed write.
+
 `FRAME_FORMAT pgm` is the opt-out: uncompressed `iNNN.pgm`, encoded and written
 inside the frame loop while the camera buffer is held, with no queue and no extra
 threads. `Intensite_ref.pgm` is a PGM in both cases.

@@ -166,6 +166,8 @@ FrameJob job(std::size_t index, std::size_t bytes = 64)
     result.height = 1;
     result.depth = 8;
     result.pixels.assign(bytes, static_cast<unsigned char>(index));
+    result.time.tv_sec = 1700000000 + static_cast<time_t>(index);
+    result.time.tv_nsec = 999999999 - static_cast<long>(index);
     return result;
 }
 
@@ -174,6 +176,7 @@ struct Sink {
     std::mutex mutex;
     std::condition_variable changed;
     std::map<std::string, Bytes> files;
+    std::map<std::string, FrameJob> jobs;    // What each write was given.
     std::vector<std::size_t> encode_order;
     std::vector<int> nice_values;
     std::size_t write_calls = 0, writes_allowed = 0;
@@ -198,9 +201,11 @@ struct Sink {
         };
     }
     FrameWriter::Write write() {
-        return [this](const std::string& name, const Bytes& bytes, std::string& error) {
+        return [this](const FrameJob& job, const Bytes& bytes, std::string& error) {
+            const std::string& name = job.name;
             std::unique_lock<std::mutex> lock(mutex);
             ++write_calls;
+            jobs[name] = job;
             changed.notify_all();
             const long index = std::atol(name.c_str() + 1);
             if (gated && (gated_index < 0 || gated_index == index)) {
@@ -253,6 +258,38 @@ void check_all_written()
         for (std::size_t k : {5, 3, 9, 0, 7}) assert(single.submit(job(k)));
     } // The destructor drains.
     assert((ordered.encode_order == std::vector<std::size_t>{5, 3, 9, 0, 7}) && ordered.files.size() == 5);
+}
+
+// The write step gets the submitted job itself (index, name and the time the frame left the loop), whichever worker
+// encoded it and whatever the finishing order: the acquisition sets the file's times from it.
+void check_write_gets_job()
+{
+    const std::size_t count = 24;
+    Sink sink;
+    sink.encode_delay_ms = [count](std::size_t index) { return static_cast<int>((count - index) % 5); };
+    std::vector<FrameJob> submitted;
+    {
+        FrameWriter writer(4, frame_writer_max_bytes, sink.encode(), sink.write(), 19);
+        for (std::size_t k = 0; k < count; ++k) {
+            FrameJob frame = job(k);
+            frame.name = "frame-" + std::to_string(k * 3) + ".jxl"; // Not derivable from the index.
+            frame.time.tv_sec = 1764288000 + static_cast<time_t>(k / 4);
+            frame.time.tv_nsec = static_cast<long>((k * 250000007ul) % 1000000000ul);
+            submitted.push_back(frame);
+            assert(writer.submit(std::move(frame)));
+        }
+        writer.drain();
+        assert(writer.written() == count);
+    }
+    assert(sink.jobs.size() == count);
+    for (const FrameJob& frame : submitted) {
+        const std::map<std::string, FrameJob>::const_iterator given = sink.jobs.find(frame.name);
+        assert(given != sink.jobs.end());
+        assert(given->second.index == frame.index && given->second.name == frame.name &&
+               given->second.time.tv_sec == frame.time.tv_sec && given->second.time.tv_nsec == frame.time.tv_nsec &&
+               given->second.width == frame.width && given->second.height == frame.height &&
+               given->second.depth == frame.depth && given->second.pixels == frame.pixels);
+    }
 }
 
 // (b) A full queue blocks submit(), which goes on once a job has finished.
@@ -416,6 +453,7 @@ int main()
     assert(frame_writer_workers == 8 && frame_writer_max_bytes == (2ull << 30) && frame_writer_nice == 10);
     check_frame_jxl();
     check_all_written();
+    check_write_gets_job();
     check_full_queue_blocks();
     check_failure();
     check_partial_drain();

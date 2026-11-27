@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <time.h>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,9 @@ struct FrameJob {
     std::string name;
     unsigned width, height, depth;
     std::vector<unsigned char> pixels;
+    // Wall clock (CLOCK_REALTIME) when the frame left the camera buffer, before any wait on a full queue: the Write
+    // step gives it to the file, whose own times would be those of the encode's end, late and out of index order.
+    struct timespec time;
 };
 
 // 8 threads at effort 2 encode ~71 frames/s against the 41-77 of a run (measured for qwlsi-gui B408); 2 GiB is
@@ -31,7 +35,7 @@ const int frame_writer_nice = 10;
 class FrameWriter {
 public:
     typedef std::function<bool(const FrameJob&, std::vector<unsigned char>& encoded, std::string& error)> Encode;
-    typedef std::function<bool(const std::string& name, const std::vector<unsigned char>& bytes, std::string& error)> Write;
+    typedef std::function<bool(const FrameJob& job, const std::vector<unsigned char>& bytes, std::string& error)> Write;
 
     FrameWriter(std::size_t workers, std::size_t max_bytes, Encode encode, Write write, int worker_nice);
     // Drains, then stops and joins the workers.

@@ -312,6 +312,8 @@ static void argumentSafety(Scratch& scratch)
     }
 }
 
+static long long wallNs(const struct timespec& time) { return time.tv_sec * 1000000000LL + time.tv_nsec; }
+
 // A JPEG XL frame as the acquisition writes it: one lossless frame whose pgmh box is the header imencode gives it.
 static cv::Mat jxlFrame(const string& path)
 {
@@ -1056,6 +1058,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
             result.index = k; result.name = cv::format("i%03zu.jxl", k);
             result.width = 8; result.height = 4; result.depth = 8;
             result.pixels.assign(32, static_cast<unsigned char>(40 + k));
+            clock_gettime(CLOCK_REALTIME, &result.time);
             return result;
         };
         require(io.writer->submit(job(1)), "first JPEG XL job refused");
@@ -1082,6 +1085,44 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
         rows = saved;
     }
     {
+        // A JPEG XL frame's file carries the job's time (when the frame left the loop), to the nanosecond, as both
+        // its modification and access time. A frame whose time cannot be set fails like a failed write.
+        const string path = scratch.directory("timing-jxl-time");
+        const RunFolder folder(path);
+        require(folder.fd() >= 0, "cannot open JPEG XL frame time test folder");
+        const vector<FrameTiming> saved = rows;
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::jxl);
+        for (size_t k : {0, 1}) {
+            FrameJob job;
+            job.index = k; job.name = cv::format("i%03zu.jxl", k);
+            job.width = 8; job.height = 4; job.depth = 8;
+            job.pixels.assign(32, static_cast<unsigned char>(90 + k));
+            job.time.tv_sec = 1764288000;                  // Not now: the file's own times would differ.
+            job.time.tv_nsec = k == 0 ? 123456789 : 2000000000; // Frame 1: no such nanosecond, utimensat refuses it.
+            require(io.writer->submit(job), "JPEG XL job refused before any failure");
+            io.writer->drain();
+        }
+        const string log = finish(io, true);
+        struct stat info;
+        require(lstat((path + "/i000.jxl").c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+                info.st_mtim.tv_sec == 1764288000 && info.st_mtim.tv_nsec == 123456789 &&
+                info.st_atim.tv_sec == 1764288000 && info.st_atim.tv_nsec == 123456789,
+                "JPEG XL frame file does not carry its job's time");
+        const string failure = "\"" + path + "/i001.jxl\": cannot set the frame time: " + strerror(EINVAL);
+        require(io.frames == 1 && rows[1].written_ms == -1 && rows[0].written_ms == saved[0].written_ms &&
+                rows[2].written_ms == saved[2].written_ms, "JPEG XL frame without its time was not marked/counted as unwritten");
+        require(io.output_error == failure && log.find("Image write error: " + failure) != string::npos,
+                "an unset JPEG XL frame time was not the run's error: " + io.output_error);
+        vector<FrameTiming> stored;
+        string error;
+        int settle;
+        require(read_frame_timing_csv(path + "/frame_timing.csv", stored, settle, error) && stored.size() == 3 &&
+                stored[0].written_ms >= 0 && stored[1].written_ms == -1 && stored[2].written_ms >= 0,
+                "frame_timing.csv does not mark the JPEG XL frame without its time: " + error);
+        jxlFrame(path + "/i000.jxl");
+        rows = saved;
+    }
+    {
         // The frames queued behind a failing one are still encoded and written, and counted.
         const string path = scratch.directory("timing-jxl-queued");
         const RunFolder folder(path);
@@ -1098,6 +1139,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
                 job.width = 12; job.height = 5; job.depth = 16;
                 const unsigned char* bytes = reinterpret_cast<const unsigned char*>(values.data());
                 job.pixels.assign(bytes, bytes + 2 * values.size());
+                clock_gettime(CLOCK_REALTIME, &job.time);
                 const bool queued = io.writer->submit(job);
                 require(queued || k == 1, "JPEG XL job refused before any failure");
             }
@@ -1120,12 +1162,52 @@ static void jxlFrames(Scratch& scratch, const string& identity, const string& de
     {
         // One-shot runs of the same command: the default, then the PGM opt-out into another folder.
         const string jxl = scratch.directory("jxl-default"), pgm = scratch.directory("jxl-pgm-twin");
+        const string command_times = scratch.path + "/jxl-default.command-times";
+        struct timespec before, after;
         for (const string& folder : {jxl, pgm}) {
             auto args = run(folder, 5); args.erase(args.begin());
             if (folder == pgm) args.insert(args.end(), {"--FRAME_FORMAT", "pgm"});
-            Child child(scratch, folder == jxl ? "jxl-default" : "jxl-pgm-twin", args);
+            if (folder == jxl) clock_gettime(CLOCK_REALTIME, &before);
+            Child child(scratch, folder == jxl ? "jxl-default" : "jxl-pgm-twin", args, false, "", [&]() {
+                if (folder != jxl) return;
+                // The wall-clock time of every mirror command of the JPEG XL run, taken on the frame loop's thread.
+                const auto audit_event = test_hardware_event;
+                test_hardware_event = [&, audit_event](const string& event, double x, double y) {
+                    audit_event(event, x, y);
+                    if (event != "dac") return;
+                    struct timespec now;
+                    clock_gettime(CLOCK_REALTIME, &now);
+                    ofstream file(command_times.c_str(), ios::app);
+                    file << wallNs(now) << "\n";
+                };
+            });
             const string diagnostic = stdoutText(child);
             require(child.wait() == 0, "one-shot frame format run failed: " + diagnostic + contents(child.log)); child.cleaned();
+            if (folder == jxl) clock_gettime(CLOCK_REALTIME, &after);
+        }
+        {
+            // A JPEG XL frame's file times are the moment it left the frame loop, not the end of its encode on a
+            // worker: within the run, in index order, and with a mirror command (the next frame's, sent on the
+            // loop's thread once this frame is queued) between two successive frames. Read before anything opens
+            // the files: a read moves the access time.
+            vector<long long> commands;
+            istringstream stream(contents(command_times));
+            for (long long time; stream >> time;) commands.push_back(time);
+            require(commands.size() >= 5, "the mirror commands of the JPEG XL run were not timed");
+            long long previous = wallNs(before);
+            for (int k = 0; k < 5; ++k) {
+                struct stat info;
+                const string name = cv::format("i%03d.jxl", k);
+                require(lstat((jxl + "/" + name).c_str(), &info) == 0 && S_ISREG(info.st_mode), "missing JPEG XL frame " + name);
+                const long long modified = wallNs(info.st_mtim);
+                require(wallNs(info.st_atim) == modified, "JPEG XL frame access and modification times differ: " + name);
+                require(modified >= previous && modified <= wallNs(after),
+                        "JPEG XL frame time is outside the run or before the previous frame's: " + name);
+                bool commanded = false;
+                for (long long command : commands) commanded = commanded || (command >= previous && command <= modified);
+                require(commanded, "no mirror command between the previous frame's time and that of " + name);
+                previous = modified;
+            }
         }
         // Only iNNN.jxl: an iNNN.pgm would be an unexpected entry.
         const auto jxl_rows = outputs(jxl, 5, 32, false, CV_8UC1, {}, true), pgm_rows = outputs(pgm, 5);
