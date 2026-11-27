@@ -31,6 +31,7 @@ Cameras are looked for on USB3 Vision first; GigE Vision cameras are found when 
 - LabJack driver libraries
 - OpenCV >= 4.x
 - libtiff
+- libjxl (JPEG XL; `sudo apt install libjxl-dev`, found through `pkg-config libjxl`; tested with 0.7.0)
 
 ### Installing Aravis
 
@@ -100,6 +101,7 @@ Acquisition parameters in `acquisition.conf` (or legacy `config_manip.txt`):
 | FSM_SETTLE_MS | Delay between a DAC command and its software-triggered exposure. If omitted, the generated schedule uses 5 ms when every consecutive command step is at most 0.75 V and 95 % of them at most 0.5 V, 10 ms up to 1.0 V, otherwise 100 ms. |
 | FSM_OVERLAP | 0 (default): sequential acquisition; 1: overlap the next mirror move and previous image write with the current frame transfer. Other values are errors. |
 | FSM_OVERLAP_MARGIN_US | Exposure guard added before the next mirror move, in microseconds (default 500; integer range 0-100000). |
+| FRAME_FORMAT | `jxl` (default, also when absent): the frames are written as lossless JPEG XL, `iNNN.jxl` (see "Frame files"). `pgm`: uncompressed `iNNN.pgm`, written inside the frame loop as before. Other values are errors, refused before the folder is cleared. |
 | SCAN_SEED | Optional unsigned seed used to reproduce RANDOM_POLAR schedules |
 | FSM_SCHEDULE | Command line only (`--FSM_SCHEDULE path`, the GUI's one-shot probe field): an FSM schedule (below) that replaces the scan pattern and NB_HOLO for that run. A key in acquisition.conf is ignored. |
 
@@ -151,8 +153,40 @@ DAC command has settled, triggers frame k, waits until trigger return plus expos
 plus margin, commands k+1 (if any), writes and returns the held buffer for k-1
 (if any), then pops and holds frame k. The last frame is written and returned after
 the loop. Thus mirror movement, settling and disk writes can overlap the USB
-transfer. The next trigger still waits for the current frame to arrive. There are
-no worker threads, and image filenames and pixel data are unchanged.
+transfer. The next trigger still waits for the current frame to arrive. The loop
+itself runs on one thread and the pixel data are unchanged; with JPEG XL frames
+(the default) "write" means copying the frame into the writer's queue (next section).
+
+### Frame files
+
+By default (`FRAME_FORMAT` absent or `jxl`) each hologram is written as `iNNN.jxl`:
+lossless JPEG XL at effort 2, 8 bits for Mono8 and 16 bits for Mono12/Mono16 (the
+16-bit container the PGM frames use). The frame loop only copies the pixels out of
+the camera buffer into a queue and returns the buffer to the camera; 8 writer
+threads at nice 10 (the loop's thread keeps the CPU) encode the frames, one codec
+thread per frame, and write them through the run folder's handle. The queue holds
+at most 2 GiB of frame bytes (512 Mono8 frames at 2048 x 2048; a single larger frame
+is still accepted): when it is full the loop waits until a frame is on disk, so the
+scan slows down and `frame_timing.csv` shows it, and no frame is dropped. The run
+ends only when every queued frame is on disk, also after Ctrl+C, a stop or a
+failure: the timing files, the `frames` count and the exit status come after that. A frame that could not
+be encoded or written fails the run with its error like a failed PGM write; the
+scan stops at the next frame, the frames already queued are still written, and
+`frames` counts the files written. A process that is killed loses the frames still
+in the queue (one frame at most with `pgm`).
+
+Each file is a JPEG XL container holding one frame and, before the codestream, an
+uncompressed `pgmh` box with the exact header OpenCV writes for that frame as PGM
+(`P5\n<width> <height>\n255\n`, or `65535` for 16 bits). This is the layout of the
+frame archives of the qwlsi-gui application, which reads these files directly; its
+`--restore-frames` gives back, byte for byte, the PGM that `FRAME_FORMAT pgm`
+writes. `include/frame_jxl.h` holds the encoder and a small decoder and is copied
+byte-identical into the qwlsi-gui repository (its `tools/check_frame_timing_sync.sh`
+compares them): change both together.
+
+`FRAME_FORMAT pgm` is the opt-out: uncompressed `iNNN.pgm`, encoded and written
+inside the frame loop while the camera buffer is held, with no queue and no extra
+threads. `Intensite_ref.pgm` is a PGM in both cases.
 
 At startup the program prints the effective mode, margin and camera exposure in
 microseconds. It reads the GUI's retained exposure without changing it. Overlap
@@ -192,6 +226,12 @@ this frame's exposure end. They are empty without a clock mapping; slack is also
 empty for the last frame or when exposure is unavailable/automatic/sequenced. On failure,
 overlap may include the already commanded next frame with no received buffer, and a
 DAC failure leaves its image's row with no trigger or buffer.
+With JPEG XL frames (`FRAME_FORMAT jxl`, the default) `written_ms` is the time the
+frame left the loop, copied into the writer's queue, not the time its file was on
+disk; a wait for room in a full queue is part of it. A frame whose encoding or
+write failed afterwards has -1, like a frame that was never written, so the timing
+verdict is suspect. With `FRAME_FORMAT pgm` it is the time the file was written,
+as before. The CSV schema and the verdict rules are the same for both.
 Older acquisitions retain their schema 1 CSV (or have no timing CSV); no reader
 depends on these diagnostics. Failure to write diagnostic files only warns.
 
@@ -340,19 +380,22 @@ precedence over all other arguments. Exit codes: 0 success/help, 1 refused/stopp
 2 usage error, 255 failure.
 
 Before each run, cleanup deletes only regular files or symlinks named `i` followed
-by at least three ASCII digits and `.pgm`, `Intensite_ref.pgm`,
+by at least three ASCII digits and `.jxl` or `.pgm`, `Intensite_ref.pgm`,
 `fsm_frame_commands.csv`, `fsm_frame_commands.csv.tmp`, `fsm_schedule.csv`,
 `fsm_schedule.csv.tmp`, `frame_timing.csv` or `frame_timing_summary.json`.
 Other entries, including configs, hidden files and directories, are kept. One
 stderr warning lists the kept entries in sorted order, with `/` after directories,
 up to 20 names then a count of the rest. Cleanup never follows symlinks or recurses.
-Archived frames named `i` plus at least three digits and `.png` or `.jxl` refuse the
+Archived frames named `i` plus at least three digits and `.png` refuse the
 run without deleting anything; choose an empty folder. So does an entry with one of
 the acquisition output names above that is not a regular file or symlink (a
 directory, a FIFO), since the run would write that name. Failure to remove an
 earlier acquisition file
 also refuses the run before hardware use; cleanup may already have removed other
 acquisition files.
+JPEG XL frames are the program's own output since `FRAME_FORMAT jxl`: a re-run
+replaces them as it replaces PGM frames (until then an `iNNN.jxl` refused the run
+as an archive). This includes frames the qwlsi-gui app compressed to `.jxl`.
 
 Every output is created exclusively through the run folder's open directory
 handle. An output name that appears in the folder during the run fails the run

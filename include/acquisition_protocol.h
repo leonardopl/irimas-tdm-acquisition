@@ -52,6 +52,7 @@ inline const std::vector<ArgumentKey>& argumentKeys()
         {"FSM_SETTLE_MS", KeyScope::Run, "DAC-to-exposure delay in milliseconds; absent: derived from command steps"},
         {"FSM_OVERLAP", KeyScope::Run, "0 sequential (default), 1 overlaps transfer with the next mirror move"},
         {"FSM_OVERLAP_MARGIN_US", KeyScope::Run, "exposure guard in microseconds (default 500)"},
+        {"FRAME_FORMAT", KeyScope::Run, "jxl lossless JPEG XL frames (default), pgm uncompressed PGM frames"},
         {"FSM_SCHEDULE", KeyScope::Run, "command line only: schedule CSV replacing the scan pattern and NB_HOLO"},
         {"AMPLI_REF", KeyScope::Run, "1 also records Intensite_ref.pgm (except with FSM_SCHEDULE)"}
     };

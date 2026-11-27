@@ -1,0 +1,151 @@
+#include "frame_writer.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+FrameWriter::FrameWriter(std::size_t workers, std::size_t max_bytes, Encode encode, Write write, int worker_nice)
+    : max_bytes_(max_bytes), encode_(std::move(encode)), write_(std::move(write)), worker_nice_(worker_nice),
+      held_bytes_(0), unfinished_(0), written_(0), stopping_(false), priority_warned_(false)
+{
+    // The workers start with SIGINT and SIGTERM blocked (a thread inherits its creator's mask): the program's stop
+    // signals keep reaching the threads that got them before the pool existed.
+    sigset_t stop_signals, previous;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    const bool masked = pthread_sigmask(SIG_BLOCK, &stop_signals, &previous) == 0;
+    try {
+        for (std::size_t i = 0; i < std::max<std::size_t>(workers, 1); ++i)
+            threads_.push_back(std::thread(&FrameWriter::work, this));
+    } catch (...) {
+        if (masked) pthread_sigmask(SIG_SETMASK, &previous, NULL);
+        stop();
+        throw;
+    }
+    if (masked) pthread_sigmask(SIG_SETMASK, &previous, NULL);
+}
+
+FrameWriter::~FrameWriter()
+{
+    drain();
+    stop();
+}
+
+void FrameWriter::stop()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+    }
+    work_.notify_all();
+    for (std::thread& thread : threads_)
+        if (thread.joinable()) thread.join();
+}
+
+bool FrameWriter::submit(FrameJob job)
+{
+    const std::size_t bytes = job.pixels.size();
+    std::unique_lock<std::mutex> lock(mutex_);
+    finished_.wait(lock, [&]() {
+        return !failures_.empty() || unfinished_ == 0 || (bytes <= max_bytes_ && held_bytes_ <= max_bytes_ - bytes);
+    });
+    if (!failures_.empty()) return false;
+    held_bytes_ += bytes;
+    ++unfinished_;
+    queue_.push_back(std::move(job));
+    lock.unlock();
+    work_.notify_one();
+    return true;
+}
+
+void FrameWriter::drain()
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    finished_.wait(lock, [&]() { return unfinished_ == 0; });
+}
+
+bool FrameWriter::failed() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !failures_.empty();
+}
+
+std::size_t FrameWriter::written() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return written_;
+}
+
+std::vector<std::pair<std::size_t, std::string> > FrameWriter::failures() const
+{
+    std::vector<std::pair<std::size_t, std::string> > result;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        result = failures_;
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+std::vector<std::size_t> FrameWriter::failed_indices() const
+{
+    std::vector<std::size_t> indices;
+    for (const std::pair<std::size_t, std::string>& failure : failures())
+        indices.push_back(failure.first);
+    return indices;
+}
+
+std::string FrameWriter::first_error() const
+{
+    const std::vector<std::pair<std::size_t, std::string> > all = failures();
+    return all.empty() ? std::string() : all.front().second;
+}
+
+void FrameWriter::work()
+{
+    // Linux gives each thread its own nice value: PRIO_PROCESS with a thread id sets this thread's only.
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), worker_nice_) != 0) {
+        const int code = errno;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!priority_warned_)
+            std::fprintf(stderr, "Warning: frame writer threads keep their priority (nice %d refused: %s)\n",
+                         worker_nice_, std::strerror(code));
+        priority_warned_ = true;
+    }
+    std::vector<unsigned char> encoded;
+    for (;;) {
+        FrameJob job;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            work_.wait(lock, [&]() { return stopping_ || !queue_.empty(); });
+            if (queue_.empty()) return;
+            job = std::move(queue_.front()); // Submission order.
+            queue_.pop_front();
+        }
+        std::string error;
+        bool done = false;
+        try {
+            done = encode_(job, encoded, error) && write_(job.name, encoded, error);
+            if (!done && error.empty()) error = job.name + ": frame not written";
+        } catch (const std::exception& exception) {
+            error = job.name + ": " + exception.what();
+        } catch (...) {
+            error = job.name + ": frame not written";
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            held_bytes_ -= job.pixels.size();
+            --unfinished_;
+            if (done) ++written_;
+            else failures_.push_back(std::make_pair(job.index, error));
+        }
+        finished_.notify_all();
+    }
+}

@@ -47,12 +47,15 @@ struct Scratch {
         require(mkdir(result.c_str(), 0700) == 0, "mkdir failed: " + result);
         return result;
     }
-    void writeConfig(bool no_roi) {
+    // The tests written for PGM frames keep them through the config's FRAME_FORMAT pgm; jxlFrames() covers the
+    // default (no key: JPEG XL).
+    void writeConfig(bool no_roi, const string& frame_format = "pgm") {
         put(config + "/acquisition.conf", string("CONFIG_SCHEMA 3\nDIM_ROI ") + (no_roi ? "-1" : "32") +
             "\nOFFSET_ROI_X " + (no_roi ? "-1" : "0") + "\nOFFSET_ROI_Y " + (no_roi ? "-1" : "0") +
             "\nPIXEL_FORMAT Mono8\nNXMAX 8\nNB_HOLO 3\nSCAN_PATTERN FERMAT\nSCAN_SEED 42\n"
             "NB_CIRCLES_ANNULAR 2\nNA_COND_LIM 1\nVXMIN -1\nVXMAX 1\nVYMIN -1\nVYMAX 1\n"
-            "AMPLI_REF 0\nFSM_SETTLE_MS 0\nFSM_OVERLAP 0\nFSM_OVERLAP_MARGIN_US 500\n");
+            "AMPLI_REF 0\nFSM_SETTLE_MS 0\nFSM_OVERLAP 0\nFSM_OVERLAP_MARGIN_US 500\n" +
+            (frame_format.empty() ? string() : "FRAME_FORMAT " + frame_format + "\n"));
     }
     ~Scratch() { if (!path.empty()) nftw(path.c_str(), remove_entry, 32, FTW_DEPTH | FTW_PHYS); }
 };
@@ -309,15 +312,34 @@ static void argumentSafety(Scratch& scratch)
     }
 }
 
+// A JPEG XL frame as the acquisition writes it: one lossless frame whose pgmh box is the header imencode gives it.
+static cv::Mat jxlFrame(const string& path)
+{
+    const string file = contents(path);
+    unsigned width = 0, height = 0, depth = 0;
+    string header, error;
+    vector<unsigned char> pixels;
+    require(frame_jxl::decode(reinterpret_cast<const unsigned char*>(file.data()), file.size(), width, height, depth,
+                              header, pixels, error), path + ": " + error);
+    const cv::Mat image = cv::Mat(height, width, depth == 8 ? CV_8UC1 : CV_16UC1, pixels.data()).clone();
+    vector<uchar> pgm;
+    require(imencode(".pgm", image, pgm), "cannot encode the reference PGM");
+    require(!header.empty() && header == frame_jxl::pgm_header(width, height, depth) && pgm.size() > header.size() &&
+            string(pgm.begin(), pgm.begin() + header.size()) == header, "pgmh is not imencode's PGM header: " + path);
+    const size_t box = file.find("pgmh"), codestream = min(file.find("jxlc"), file.find("jxlp"));
+    require(box != string::npos && box < codestream, "pgmh does not precede the codestream: " + path);
+    return image;
+}
+
 // Every entry of the folder must be an expected output (a regular file) or one of the entries the test seeded there.
 static vector<FrameTiming> outputs(const string& folder, int count, int dimension = 32, bool reference = false,
-                                   int cv_type = CV_8UC1, const set<string>& seeded = {})
+                                   int cv_type = CV_8UC1, const set<string>& seeded = {}, bool jxl = false)
 {
     set<string> expected = {"fsm_frame_commands.csv", "frame_timing.csv", "frame_timing_summary.json"};
     for (int k = 0; k < count; ++k) {
-        const string name = cv::format("i%03d.pgm", k);
+        const string name = cv::format(jxl ? "i%03d.jxl" : "i%03d.pgm", k);
         expected.insert(name);
-        const cv::Mat image = imread(folder + "/" + name, IMREAD_UNCHANGED);
+        const cv::Mat image = jxl ? jxlFrame(folder + "/" + name) : imread(folder + "/" + name, IMREAD_UNCHANGED);
         require(!image.empty() && image.rows == dimension && image.cols == dimension && image.type() == cv_type, "wrong frame geometry: " + name);
     }
     if (reference) expected.insert("Intensite_ref.pgm");
@@ -713,13 +735,13 @@ static void cleanupPreservation(Scratch& scratch, const string& identity)
 {
     for (bool session : {false, true}) {
         const string name = session ? "session-cleanup" : "cli-cleanup", folder = scratch.directory(name);
-        const vector<string> stale = {"i007.pgm", "i0000.pgm", "Intensite_ref.pgm", "frame_timing.csv",
+        const vector<string> stale = {"i007.pgm", "i0000.pgm", "i000.jxl", "i0123.jxl", "Intensite_ref.pgm", "frame_timing.csv",
             "frame_timing_summary.json", "fsm_frame_commands.csv", "fsm_frame_commands.csv.tmp",
             "fsm_schedule.csv", "fsm_schedule.csv.tmp"};
         for (const string& file : stale) put(folder + "/" + file, "stale");
-        set<string> kept = {"notes.txt", "Mask.png", ".hidden", "i01.pgm", "i000.pgm.bak",
+        set<string> kept = {"notes.txt", "Mask.png", ".hidden", "i01.pgm", "i000.pgm.bak", "i01.jxl", "i000.jxl.bak",
             "acquisition.conf", "processing.conf", "config/", "user-link"};
-        for (const string& file : {"notes.txt", "Mask.png", ".hidden", "i01.pgm", "i000.pgm.bak",
+        for (const string& file : {"notes.txt", "Mask.png", ".hidden", "i01.pgm", "i000.pgm.bak", "i01.jxl", "i000.jxl.bak",
                 "acquisition.conf", "processing.conf"}) put(folder + "/" + file, "user content");
         require(mkdir((folder + "/config").c_str(), 0700) == 0, "cannot make preserved directory");
         put(folder + "/config/inside", "nested content");
@@ -728,6 +750,7 @@ static void cleanupPreservation(Scratch& scratch, const string& identity)
         require(symlink(target.c_str(), (folder + "/i009.pgm").c_str()) == 0, "cannot create own-output symlink");
         require(symlink("notes.txt", (folder + "/user-link").c_str()) == 0, "cannot create user symlink");
         require(symlink("missing-target", (folder + "/i011.pgm").c_str()) == 0, "cannot create dangling own-output symlink");
+        require(symlink(target.c_str(), (folder + "/i012.jxl").c_str()) == 0, "cannot create own-output JPEG XL symlink");
         // Exercise warning sorting and the limit without hiding any of the named user entries above.
         for (int k = 0; k < 25; ++k) {
             const string file = cv::format("z-user-%02d", k);
@@ -743,8 +766,8 @@ static void cleanupPreservation(Scratch& scratch, const string& identity)
         set<string> seeded;
         for (const string& entry : kept) seeded.insert(entry.back() == '/' ? entry.substr(0, entry.size() - 1) : entry);
         outputs(folder, 3, 32, false, CV_8UC1, seeded);
-        for (const string& file : {"i007.pgm", "i0000.pgm", "Intensite_ref.pgm", "fsm_frame_commands.csv.tmp",
-                "fsm_schedule.csv", "fsm_schedule.csv.tmp", "i009.pgm", "i011.pgm"}) {
+        for (const string& file : {"i007.pgm", "i0000.pgm", "i000.jxl", "i0123.jxl", "Intensite_ref.pgm", "fsm_frame_commands.csv.tmp",
+                "fsm_schedule.csv", "fsm_schedule.csv.tmp", "i009.pgm", "i011.pgm", "i012.jxl"}) {
             struct stat info;
             require(lstat((folder + "/" + file).c_str(), &info) != 0 && errno == ENOENT, "stale output survived: " + file);
         }
@@ -800,16 +823,18 @@ static void clearRefusals(Scratch& scratch, const string& identity)
                 reply.values.at("error").find(reason) != string::npos, "failed clear lacked DONE status 1/folder/reason");
         require(contents(child.audit) == before, "failed clear moved hardware");
     };
-    for (const string& archived : {"i000.jxl", "i003.png"}) {
+    for (const string& archived : {"i003.png"}) {
         const string folder = scratch.directory("archived-" + archived);
         put(folder + "/" + archived, "archived frame");
         put(folder + "/i000.pgm", "earlier frame"); // Sorts before the PNG; must not be removed first.
+        put(folder + "/i000.jxl", "earlier JPEG XL frame"); // An own output since FRAME_FORMAT jxl; kept by a refusal too.
         put(folder + "/frame_timing.csv", "earlier timing");
         refused(folder, '"' + archived + "\"; choose an empty folder");
         cliClearRefusal(scratch, folder, "cli-archived-" + archived);
         require(contents(folder + "/" + archived) == "archived frame" &&
                 contents(folder + "/i000.pgm") == "earlier frame" &&
-                contents(folder + "/frame_timing.csv") == "earlier timing" && files(folder).size() == 3,
+                contents(folder + "/i000.jxl") == "earlier JPEG XL frame" &&
+                contents(folder + "/frame_timing.csv") == "earlier timing" && files(folder).size() == 4,
                 "archive refusal deleted or wrote files");
     }
     // An own-output name that is not a regular file or symlink would be written by the run: refused, nothing deleted.
@@ -919,11 +944,11 @@ static void adapterFreshness(ArvCamera* camera)
     const RunFolder folder(".");
     const vector<ScanFrameCommand> commands;
     FrameLoopOptions options;
-    AcquisitionFrameIO first(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1);
+    AcquisitionFrameIO first(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
     first.first_latch.valid = true; first.first_latch.camera_ns = 12345;
     first.frames = 7; first.doodle_index = 4;
     this_thread::sleep_for(chrono::milliseconds(2));
-    AcquisitionFrameIO second(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1);
+    AcquisitionFrameIO second(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
     require(second.origin > first.origin && second.now_ms() < first.now_ms(), "run adapter reused the clock origin");
     require(!second.first_latch.valid && second.first_latch.camera_ns == 0 && second.frames == 0 && second.doodle_index == 0,
             "run adapter retained latch/progress state");
@@ -983,7 +1008,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
             cout << "SKIP assertion: process can write to a 0500 directory (root/permission override); timing I/O case skipped.\n";
         } else {
             require(errno == EACCES, "timing permission probe failed for a reason other than EACCES");
-            AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1);
+            AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
             const string log = finish(io, true);
             require(io.output_error.empty(), "timing I/O warning failed an otherwise completed scan");
             for (const string& label : {"frame timing", "frame timing summary"})
@@ -999,7 +1024,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
         require(symlink(outside.c_str(), (path + "/frame_timing.csv").c_str()) == 0, "cannot plant timing symlink");
         const RunFolder folder(path);
         require(folder.fd() >= 0, "cannot open taken timing test folder");
-        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
         finish(io, true);
         require(io.output_error.find(path + "/frame_timing.csv") != string::npos &&
                 io.output_error.find("nothing was overwritten") != string::npos, "taken timing name did not fail the scan");
@@ -1011,11 +1036,246 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
     {
         const RunFolder folder(scratch.directory("timing-incomplete"));
         require(folder.fd() >= 0, "cannot open incomplete timing test folder");
-        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
         require(io.output_error.empty(), "fresh timing adapter retained an error");
         finish(io, false);
         require(io.output_error == "hologram acquisition did not complete", "failed scan lost its default error");
     }
+    {
+        // JPEG XL: finish() waits for the writer threads. A frame they could not write is marked not written in the
+        // timing rows, fails the run with its error and is not counted; the frames queued after it are still written.
+        const string path = scratch.directory("timing-jxl-failure");
+        put(path + "/i001.jxl", "taken");
+        const RunFolder folder(path);
+        require(folder.fd() >= 0, "cannot open JPEG XL timing test folder");
+        const vector<FrameTiming> saved = rows;
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::jxl);
+        require(io.writer && io.frames == 0, "JPEG XL adapter has no writer");
+        auto job = [](size_t k) {
+            FrameJob result;
+            result.index = k; result.name = cv::format("i%03zu.jxl", k);
+            result.width = 8; result.height = 4; result.depth = 8;
+            result.pixels.assign(32, static_cast<unsigned char>(40 + k));
+            return result;
+        };
+        require(io.writer->submit(job(1)), "first JPEG XL job refused");
+        const auto deadline = chrono::steady_clock::now() + chrono::seconds(5);
+        while (!io.writer->failed()) {
+            require(chrono::steady_clock::now() < deadline, "the taken JPEG XL frame name did not fail");
+            this_thread::sleep_for(chrono::milliseconds(1));
+        }
+        require(!io.writer->submit(job(3)), "a submit after a failed frame was accepted");
+        const string log = finish(io, true);
+        const string failure = "refusing to write \"" + path + "/i001.jxl\"";
+        require(io.frames == 0 && rows[1].written_ms == -1 && rows[0].written_ms == saved[0].written_ms &&
+                rows[2].written_ms == saved[2].written_ms, "failed JPEG XL frame was not marked/counted as unwritten");
+        require(io.output_error.find(failure) == 0 && io.output_error.find("nothing was overwritten") != string::npos &&
+                log.find("Image write error: " + failure) != string::npos, "JPEG XL write failure was not the run's error");
+        vector<FrameTiming> stored;
+        string error;
+        int settle;
+        require(read_frame_timing_csv(path + "/frame_timing.csv", stored, settle, error) && stored.size() == 3 &&
+                stored[0].written_ms >= 0 && stored[1].written_ms == -1 && stored[2].written_ms >= 0,
+                "frame_timing.csv does not mark the failed JPEG XL frame: " + error);
+        require(contents(path + "/i001.jxl") == "taken" && files(path) == (set<string>{"i001.jxl", "frame_timing.csv",
+                "frame_timing_summary.json"}), "failed JPEG XL write changed the folder");
+        rows = saved;
+    }
+    {
+        // The frames queued behind a failing one are still encoded and written, and counted.
+        const string path = scratch.directory("timing-jxl-queued");
+        const RunFolder folder(path);
+        require(folder.fd() >= 0, "cannot open JPEG XL queue test folder");
+        require(mkdir((path + "/i000.jxl").c_str(), 0700) == 0, "cannot block a JPEG XL frame name");
+        const vector<FrameTiming> saved = rows;
+        {
+            AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 2, CV_16UC1, FrameFormat::jxl);
+            vector<unsigned short> values(12 * 5);
+            for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<unsigned short>(i * 1093 + 7);
+            for (size_t k : {2, 0, 1}) { // Frame 0 fails; 1 may be refused if that failure is already known.
+                FrameJob job;
+                job.index = k; job.name = cv::format("i%03zu.jxl", k);
+                job.width = 12; job.height = 5; job.depth = 16;
+                const unsigned char* bytes = reinterpret_cast<const unsigned char*>(values.data());
+                job.pixels.assign(bytes, bytes + 2 * values.size());
+                const bool queued = io.writer->submit(job);
+                require(queued || k == 1, "JPEG XL job refused before any failure");
+            }
+            finish(io, true);
+            const bool second = exists(path + "/i001.jxl");
+            require(io.frames == (second ? 2u : 1u) && rows[0].written_ms == -1 && rows[2].written_ms == saved[2].written_ms &&
+                    io.output_error.find(path + "/i000.jxl") != string::npos, "queued JPEG XL frames were lost with a failure");
+            const cv::Mat image = jxlFrame(path + "/i002.jxl");
+            require(image.type() == CV_16UC1 && image.cols == 12 && image.rows == 5 &&
+                    !memcmp(image.data, values.data(), 2 * values.size()), "16-bit JPEG XL frame changed its values");
+        }
+        rows = saved;
+    }
+}
+
+// The default frame format: lossless JPEG XL frames written by the worker threads (FRAME_FORMAT absent or jxl).
+static void jxlFrames(Scratch& scratch, const string& identity, const string& device_id)
+{
+    scratch.writeConfig(false, ""); // No FRAME_FORMAT in the config and none on the command lines below.
+    {
+        // One-shot runs of the same command: the default, then the PGM opt-out into another folder.
+        const string jxl = scratch.directory("jxl-default"), pgm = scratch.directory("jxl-pgm-twin");
+        for (const string& folder : {jxl, pgm}) {
+            auto args = run(folder, 5); args.erase(args.begin());
+            if (folder == pgm) args.insert(args.end(), {"--FRAME_FORMAT", "pgm"});
+            Child child(scratch, folder == jxl ? "jxl-default" : "jxl-pgm-twin", args);
+            const string diagnostic = stdoutText(child);
+            require(child.wait() == 0, "one-shot frame format run failed: " + diagnostic + contents(child.log)); child.cleaned();
+        }
+        // Only iNNN.jxl: an iNNN.pgm would be an unexpected entry.
+        const auto jxl_rows = outputs(jxl, 5, 32, false, CV_8UC1, {}, true), pgm_rows = outputs(pgm, 5);
+        require(cv::norm(jxlFrame(jxl + "/i000.jxl"), jxlFrame(jxl + "/i001.jxl"), cv::NORM_INF) != 0,
+                "Fake frames no longer differ from one another; extend the fixture");
+        for (int k = 0; k < 5; ++k) {
+            // The Fake camera's pattern depends on the frame id, which a fresh process counts from the same start:
+            // same pixels in both runs, and the PGM is the stored header followed by the decoded pixels (what the
+            // app's --restore-frames rebuilds).
+            require(jxl_rows[k].frame_id == pgm_rows[k].frame_id, "Fake frame ids differ between identical runs; extend the fixture");
+            const cv::Mat frame = jxlFrame(jxl + cv::format("/i%03d.jxl", k));
+            const string file = contents(pgm + cv::format("/i%03d.pgm", k));
+            const string header = frame_jxl::pgm_header(32, 32, 8);
+            require(frame.type() == CV_8UC1 && frame.isContinuous() && file.size() == header.size() + 32 * 32 &&
+                    file.substr(0, header.size()) == header && !memcmp(file.data() + header.size(), frame.data, 32 * 32),
+                    "JPEG XL frame differs from the PGM frame of the same run command");
+        }
+    }
+    {
+        Child child(scratch, "jxl-session", launch(identity));
+        child.reply("HELLO");
+        const string folder = scratch.directory("jxl-session");
+        child.send(run(folder, 4)); done(child, 0, 4);
+        outputs(folder, 4, 32, false, CV_8UC1, {}, true);
+        // An unknown format is refused before the folder is cleared or anything moves.
+        for (const string& bad : {"bad", "JXL", "png"}) {
+            const string before = contents(child.audit), frame = contents(folder + "/i003.jxl");
+            const set<string> entries = files(folder);
+            auto command = run(folder); command.insert(command.end(), {"--FRAME_FORMAT", bad});
+            child.send(command);
+            const auto reply = child.reply("DONE");
+            require(reply.values.at("status") == "1" && reply.values.at("frames") == "0" &&
+                    reply.values.at("error") == "FRAME_FORMAT must be jxl or pgm", "bad FRAME_FORMAT was not refused by name");
+            require(files(folder) == entries && contents(folder + "/i003.jxl") == frame && contents(child.audit) == before,
+                    "bad FRAME_FORMAT cleared files or moved hardware");
+        }
+        // A shorter re-run replaces the earlier JPEG XL frames; so does a run in the other format, both ways.
+        child.send(run(folder, 2)); done(child, 0, 2);
+        outputs(folder, 2, 32, false, CV_8UC1, {}, true);
+        auto command = run(folder); command.insert(command.end(), {"--FRAME_FORMAT", "pgm"});
+        child.send(command); done(child, 0, 3);
+        outputs(folder, 3);
+        // Explicit jxl, overlap order (the held frame is queued one iteration later) and the PGM intensity reference.
+        command = run(folder, 4); command.insert(command.end(), {"--FRAME_FORMAT", "jxl", "--FSM_OVERLAP", "1", "--AMPLI_REF", "1"});
+        child.send(command); done(child, 0, 4);
+        outputs(folder, 4, 32, true, CV_8UC1, {}, true);
+        require(!imread(folder + "/Intensite_ref.pgm", IMREAD_UNCHANGED).empty(), "the intensity reference is not a PGM");
+        child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
+        require(child.wait() == 0, "JPEG XL session failed"); child.cleaned();
+    }
+    {
+        // 16-bit frames keep the camera's values (Mono16 in the 16-bit container, as PGM has it).
+        const string jxl = scratch.directory("jxl-mono16"), pgm = scratch.directory("jxl-mono16-pgm");
+        for (const string& folder : {jxl, pgm}) {
+            Child child(scratch, folder == jxl ? "jxl-mono16" : "jxl-mono16-pgm", launch(device_id, "Mono16"));
+            require(child.reply("HELLO").values.at("format") == "Mono16", "Mono16 selection failed");
+            auto command = run(folder); command.insert(command.end(), {"--PIXEL_FORMAT", "Mono16"});
+            if (folder == pgm) command.insert(command.end(), {"--FRAME_FORMAT", "pgm"});
+            child.send(command); done(child, 0, 3);
+            child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
+            require(child.wait() == 0, "Mono16 frame format session failed"); child.cleaned();
+        }
+        const auto jxl_rows = outputs(jxl, 3, 32, false, CV_16UC1, {}, true), pgm_rows = outputs(pgm, 3, 32, false, CV_16UC1);
+        for (int k = 0; k < 3; ++k) {
+            require(jxl_rows[k].frame_id == pgm_rows[k].frame_id, "Fake frame ids differ between identical sessions; extend the fixture");
+            const cv::Mat frame = jxlFrame(jxl + cv::format("/i%03d.jxl", k));
+            const cv::Mat reference = imread(pgm + cv::format("/i%03d.pgm", k), IMREAD_UNCHANGED);
+            require(frame.type() == CV_16UC1 && reference.type() == CV_16UC1 && frame.size() == reference.size() &&
+                    cv::norm(frame, reference, cv::NORM_INF) == 0, "16-bit JPEG XL frame differs from the PGM frame");
+            vector<uchar> encoded;
+            require(imencode(".pgm", frame, encoded) && contents(pgm + cv::format("/i%03d.pgm", k)) ==
+                    string(encoded.begin(), encoded.end()), "16-bit PGM cannot be rebuilt from the JPEG XL frame");
+        }
+    }
+    {
+        // A frame name taken during the run: that frame fails on its writer thread, the run reports it and stops.
+        const string folder = scratch.directory("jxl-taken"), arm = scratch.path + "/arm-jxl", outside = scratch.path + "/outside-jxl";
+        put(outside, "outside content");
+        Child child(scratch, "jxl-taken", launch(identity), false, "", [&]() {
+            const auto audit_event = test_hardware_event;
+            test_hardware_event = [&, audit_event](const string& event, double x, double y) {
+                audit_event(event, x, y);
+                if (event != "dac" || !exists(arm)) return;
+                require(unlink(arm.c_str()) == 0, "cannot disarm injection");
+                require(symlink(outside.c_str(), (folder + "/i001.jxl").c_str()) == 0, "cannot plant frame symlink");
+            };
+        });
+        child.reply("HELLO");
+        put(arm, "armed");
+        child.send(run(folder, 6, 20));
+        const auto reply = child.reply("DONE");
+        const int frames = stoi(reply.values.at("frames"));
+        require(reply.values.at("status") == "255" && reply.values.at("error").find(folder + "/i001.jxl") != string::npos &&
+                reply.values.at("error").find("nothing was overwritten") != string::npos,
+                "taken JPEG XL frame lacked its failure/name: " + contents(child.log));
+        struct stat info;
+        require(contents(outside) == "outside content" && lstat((folder + "/i001.jxl").c_str(), &info) == 0 &&
+                S_ISLNK(info.st_mode), "JPEG XL frame write followed or replaced a symlink");
+        int written = 0;
+        for (const auto& name : files(folder))
+            if (name.size() == 8 && name.substr(4) == ".jxl" && name != "i001.jxl") { jxlFrame(folder + "/" + name); ++written; }
+        // 20 ms a frame: the failure is known long before the last frame, so the scan stopped early.
+        require(frames == written && frames >= 1 && frames < 5, "DONE frames is not the number of JPEG XL frames on disk");
+        vector<FrameTiming> rows;
+        string error;
+        int settle;
+        require(read_frame_timing_csv(folder + "/frame_timing.csv", rows, settle, error), "timing of the failed run missing: " + error);
+        int marked = 0;
+        for (const FrameTiming& row : rows) marked += row.written_ms >= 0;
+        require(rows.size() >= 2 && rows.size() < 6 && rows[0].written_ms >= 0 && rows[1].written_ms == -1 && marked == frames,
+                "frame_timing.csv does not mark the failed JPEG XL frame");
+        require(contents(child.log).find("Image write error: refusing to write \"" + folder + "/i001.jxl\"") != string::npos,
+                "the JPEG XL write failure was not printed");
+        // The planted symlink is an own-output name: the next run replaces it.
+        child.send(run(folder)); done(child, 0, 3);
+        outputs(folder, 3, 32, false, CV_8UC1, {}, true);
+        require(contents(outside) == "outside content", "re-run wrote through the planted symlink");
+        child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
+        require(child.wait() == 0, "JPEG XL write failure poisoned the session"); child.cleaned();
+    }
+    {
+        // A stop keeps every queued frame: DONE comes after the last one is on disk.
+        const string folder = scratch.directory("jxl-stop");
+        Child child(scratch, "jxl-stop", launch(identity));
+        child.reply("HELLO"); child.send(run(folder, 100, 30));
+        const auto deadline = chrono::steady_clock::now() + chrono::seconds(5);
+        while (!exists(folder + "/i000.jxl")) {
+            require(chrono::steady_clock::now() < deadline, "RUN did not produce its first JPEG XL frame");
+            this_thread::sleep_for(chrono::milliseconds(2));
+        }
+        require(kill(child.pid, SIGTERM) == 0, "kill failed");
+        const auto reply = child.reply("DONE");
+        const int frames = stoi(reply.values.at("frames"));
+        require(reply.values.at("status") == "1" && frames > 0 && frames < 100 && !reply.values.at("error").empty(),
+                "active JPEG XL stop did not return partial DONE status 1");
+        int written = 0;
+        for (const auto& name : files(folder))
+            if (name.size() == 8 && name.substr(4) == ".jxl") { jxlFrame(folder + "/" + name); ++written; }
+        require(written == frames, "a stopped run lost queued JPEG XL frames");
+        child.expectEof();
+        require(child.wait() == 1, "active JPEG XL stop changed the exit status"); child.cleaned();
+        vector<FrameTiming> rows;
+        string error;
+        int settle;
+        require(read_frame_timing_csv(folder + "/frame_timing.csv", rows, settle, error), "partial timing missing: " + error);
+        int marked = 0;
+        for (const FrameTiming& row : rows) marked += row.written_ms >= 0;
+        require(marked == frames && rows.size() < 100, "stopped JPEG XL run's timing rows disagree with its frames");
+    }
+    scratch.writeConfig(false);
 }
 
 static void cliRun(Scratch& scratch, bool no_roi)
@@ -1075,6 +1335,7 @@ int main()
         eofAfterRun(scratch, identity);
         clearRefusals(scratch, identity);
         cleanupPreservation(scratch, identity);
+        jxlFrames(scratch, identity, device_id);
         failedRun(scratch, identity);
         takenOutputs(scratch, identity);
         idleEof(scratch, identity, false);

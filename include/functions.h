@@ -45,7 +45,7 @@ bool resolve_nxmax(const string& file_path, const map<string, string>& overrides
 string ampli_ref_config_path(const string& acquisition_path, const string& processing_path);
 bool is_acquisition_output(const string& name);
 // Read the whole listing before deleting only regular files/symlinks with own-output names.
-// Archived frames and own-output names that are not regular files/symlinks refuse without deletions.
+// Archived frames (indexed .png) and own-output names that are not regular files/symlinks refuse without deletions.
 // Other entries are returned sorted (directories end in '/').
 // Uses the caller's open directory. Returns 1 on list/read/close/inspect/unlink failure, naming the folder/entry.
 // Unlink may partially clear.

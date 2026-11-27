@@ -173,9 +173,10 @@ bool indexed_frame(const string& name, const string& extension)
 
 bool is_acquisition_output(const string& name)
 {
-    // main.cpp writes every output through RunFolder: i%03zu.pgm, Intensite_ref.pgm,
-    // both frame_timing files and the two fsm CSVs (published via their .tmp files).
-    return indexed_frame(name, ".pgm") || name == "Intensite_ref.pgm" ||
+    // main.cpp writes every output through RunFolder: i%03zu.jxl (FRAME_FORMAT pgm: i%03zu.pgm),
+    // Intensite_ref.pgm, both frame_timing files and the two fsm CSVs (published via their .tmp files).
+    // A JPEG XL frame is the program's own raw output: a re-run replaces it as it replaces a PGM frame.
+    return indexed_frame(name, ".jxl") || indexed_frame(name, ".pgm") || name == "Intensite_ref.pgm" ||
         name == "fsm_frame_commands.csv" || name == "fsm_frame_commands.csv.tmp" ||
         name == "fsm_schedule.csv" || name == "fsm_schedule.csv.tmp" ||
         name == "frame_timing.csv" || name == "frame_timing_summary.json";
@@ -219,7 +220,7 @@ int clear_acquisition(const RunFolder& run_folder, vector<string>& left, string&
     sort(names.begin(), names.end());
     // Check the entire listing before removing anything: archives cannot mix with a new run.
     for (const string& name : names) {
-        if (indexed_frame(name, ".png") || indexed_frame(name, ".jxl")) {
+        if (indexed_frame(name, ".png")) {
             error = "Cannot clear acquisition directory " + acquisition_protocol::diagnosticWord(rep) +
                     ": archived frame " + acquisition_protocol::diagnosticWord(name) +
                     "; choose an empty folder";
