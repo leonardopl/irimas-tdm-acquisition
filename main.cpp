@@ -110,8 +110,8 @@ static void ParkFsm(Ljack_DAC* dac)
 // FRAME_FORMAT: how the hologram frames iNNN are stored. Intensite_ref.pgm is always PGM.
 enum class FrameFormat { jxl, pgm };
 
-// What a run that did not finish reports when nothing names a cause. A stop replaces the last two; an error that
-// names a frame or an output is kept beside it (runOnce).
+// What a run that did not finish reports when nothing names a cause. A stop replaces the last two; the error of a
+// frame or an output that failed is kept beside it (runOnce).
 static const char* const acquisition_stopped = "acquisition stopped";
 static const char* const hologram_incomplete = "hologram acquisition did not complete";
 static const char* const reference_incomplete = "reference acquisition did not complete";
@@ -128,12 +128,12 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                    const RunFolder& folder,
                    const vector<ScanFrameCommand>& commands,
                    FrameLoopOptions options, int bytes_per_pixel, int cv_type, const string& pixel_format_str,
-                   FrameFormat frame_format, size_t& frames, string& error);
+                   FrameFormat frame_format, size_t& frames, string& error, bool& output_failed);
 bool AcquireIntensityRef(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                          const RunFolder& folder, int dimROI,
                          int offsetROI_X, int offsetROI_Y,
                          const string& pixel_format_str, int settle_ms,
-                         int bytes_per_pixel, int cv_type, string& write_error);
+                         int bytes_per_pixel, int cv_type, string& write_error, bool& output_failed);
 
 // All run configuration and schedules are resolved before clearing files or commanding hardware.
 // Both CLI and RUN use this function; no per-run data is retained by the connection.
@@ -514,15 +514,17 @@ static RunResult runOnce(const map<string, string>& args, Connection& connection
         return RunResult(StopRequested() ? 1 : -1, 0, StopRequested() ? "acquisition stopped" : e.what());
     }
     RunResult result;
+    // Set with `error` by the frame adapter or the reference capture when a frame or an output file failed.
+    bool output_failed = false;
     try {
         if (!AcquireImages(connection.camera, connection.dac.get(), folder, c.frame_commands,
                            c.frame_loop_options, c.bytes_per_pixel, c.cv_type, c.pixel_format_str, c.frame_format,
-                           result.frames, error))
+                           result.frames, error, output_failed))
             throw runtime_error(error.empty() ? hologram_incomplete : error);
         if (c.b_AmpliRef == 1 && !c.fsm_schedule)
             if (!AcquireIntensityRef(connection.camera, connection.dac.get(), folder, c.dimROI,
                                      c.offsetROI_X, c.offsetROI_Y, c.pixel_format_str,
-                                     c.fsm_settle_ms, c.bytes_per_pixel, c.cv_type, error))
+                                     c.fsm_settle_ms, c.bytes_per_pixel, c.cv_type, error, output_failed))
                 throw runtime_error(error.empty() ? reference_incomplete : error);
     } catch (const exception& e) {
         result.status = -1;
@@ -531,10 +533,9 @@ static RunResult runOnce(const map<string, string>& args, Connection& connection
     if (StopRequested()) {
         result.status = 1; // The original SIGINT handler exited with 1.
         // A frame or output that failed stays named beside the stop: a queued frame can fail while the stopped run
-        // drains, and DONE would otherwise lose its file name and cause.
-        const bool named = !result.error.empty() && result.error != hologram_incomplete &&
-                           result.error != reference_incomplete && result.error != acquisition_stopped;
-        result.error = named ? string(acquisition_stopped) + "; " + result.error : string(acquisition_stopped);
+        // drains, and DONE would otherwise lose its file name and cause. Anything else a stopped run threw is not
+        // a frame's failure: the stop alone is reported.
+        result.error = output_failed ? string(acquisition_stopped) + "; " + error : string(acquisition_stopped);
     }
     return result;
 }
@@ -1171,17 +1172,16 @@ static string PixelFormatName(ArvPixelFormat format)
 
 // A frame is stored as width x height samples of the requested format, the rows one after the other. A buffer in
 // another format (ConfigureCamera only prints a refused format, and a one-shot run does not read it back) or with
-// padded rows would be saved with wrong pixel values under a valid name: false, with the frame's error.
-// file: the frame's quoted path (diagnosticWord).
-static bool FrameBufferMatches(ArvPixelFormat actual, int padding_x, const string& requested, const string& file,
-                               string& error)
+// padded rows would be saved with wrong pixel values under a valid name: false, with the reason (the caller names
+// the frame). Nothing is allocated for a buffer that matches.
+static bool FrameBufferMatches(ArvPixelFormat actual, int padding_x, const string& requested, string& reason)
 {
     if (actual != RequestedPixelFormat(requested)) {
-        error = file + ": camera buffer is " + PixelFormatName(actual) + ", the run asked for " + requested;
+        reason = "camera buffer is " + PixelFormatName(actual) + ", the run asked for " + requested;
         return false;
     }
     if (padding_x != 0) {
-        error = file + ": camera rows are padded by " + to_string(padding_x) + " bytes";
+        reason = "camera rows are padded by " + to_string(padding_x) + " bytes";
         return false;
     }
     return true;
@@ -1196,13 +1196,17 @@ struct AcquisitionFrameIO {
     const RunFolder& folder;
     vector<uchar> encoded;
     string output_error;
+    // output_error names a frame or an output file that failed (not only a scan that did not complete): a stopped
+    // run reports it beside the stop (runOnce).
+    bool output_failed = false;
     const vector<ScanFrameCommand>& commands;
     FrameLoopOptions options;
     int bytes_per_pixel, cv_type;
     const string pixel_format; // The run's PIXEL_FORMAT: every frame's buffer is checked against it.
     // JPEG XL only: frames are copied out of the camera buffer and encoded and written on these threads.
     unique_ptr<FrameWriter> writer;
-    // output_error is the writer's (a refused submit recorded it): finish() replaces it by the final first error.
+    // output_error is the writer's (a refused submit recorded it), or a queued frame had already failed when this
+    // adapter recorded its own: finish() replaces it by the writer's final first error.
     bool writer_error = false;
     const std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
     bool latch_supported;
@@ -1315,16 +1319,23 @@ struct AcquisitionFrameIO {
         }
         return true;
     }
+    // output_error now holds this adapter's own error for a frame (the buffer check, a short buffer, an exception, a
+    // failed PGM write). A queued JPEG XL frame that had failed before it failed first: finish() reports that one.
+    void frame_failed() {
+        output_failed = true;
+        if (writer && writer->failed()) writer_error = true;
+    }
     // Both formats, before the frame is written or queued: false, with the run's error, when the buffer is not what
-    // the run stores (FrameBufferMatches). The scan stops, as for a failed write.
+    // the run stores (FrameBufferMatches). The scan stops, as for a failed write. Called inside the write paths' try
+    // blocks; the frame's quoted path is built only for a refused buffer.
     bool stored_as_requested(Buffer buffer, const string& name) {
         gint padding_x = 0, padding_y = 0; // Padding after the last row is not copied.
         arv_buffer_get_image_padding(buffer, &padding_x, &padding_y);
-        string error;
-        if (FrameBufferMatches(arv_buffer_get_image_pixel_format(buffer), padding_x, pixel_format,
-                               acquisition_protocol::diagnosticWord(folder.path() + "/" + name), error))
+        string reason;
+        if (FrameBufferMatches(arv_buffer_get_image_pixel_format(buffer), padding_x, pixel_format, reason))
             return true;
-        output_error = error;
+        output_error = acquisition_protocol::diagnosticWord(folder.path() + "/" + name) + ": " + reason;
+        frame_failed();
         cerr << "Image write error: " << output_error << endl;
         return false;
     }
@@ -1333,8 +1344,8 @@ struct AcquisitionFrameIO {
     // failed PGM write, and finish() reports every failure.
     bool queue(size_t k, Buffer buffer) {
         const string name = format("i%03zu.jxl", k);
-        if (!stored_as_requested(buffer, name)) return false;
         try {
+            if (!stored_as_requested(buffer, name)) return false;
             size_t data_size = 0;
             const void* data = arv_buffer_get_image_data(buffer, &data_size);
             FrameJob job;
@@ -1352,7 +1363,7 @@ struct AcquisitionFrameIO {
                     return true;
                 if (output_error.empty()) {
                     output_error = writer->first_error(); // Provisional: a lower frame can still fail (finish()).
-                    writer_error = true;
+                    writer_error = output_failed = true;
                 }
                 return false;
             }
@@ -1361,6 +1372,7 @@ struct AcquisitionFrameIO {
         } catch (const std::exception& error) {
             output_error = acquisition_protocol::diagnosticWord(folder.path() + "/" + name) + ": " + error.what();
         }
+        frame_failed();
         cerr << "Image write error: " << output_error << endl;
         return false;
     }
@@ -1368,8 +1380,8 @@ struct AcquisitionFrameIO {
         if (writer) return queue(k, buffer);
         // The camera buffer stays held until encoding and the complete write return.
         const string name = format("i%03zu.pgm", k);
-        if (!stored_as_requested(buffer, name)) return false;
         try {
+            if (!stored_as_requested(buffer, name)) return false;
             size_t data_size;
             const void* data = arv_buffer_get_image_data(buffer, &data_size);
             cv::Mat frame(arv_buffer_get_image_height(buffer), arv_buffer_get_image_width(buffer),
@@ -1383,6 +1395,7 @@ struct AcquisitionFrameIO {
         } catch (const std::exception& error) {
             output_error = acquisition_protocol::diagnosticWord(folder.path() + "/" + name) + ": " + error.what();
         }
+        frame_failed();
         cerr << "Image write error: " << output_error << endl;
         return false;
     }
@@ -1411,9 +1424,13 @@ struct AcquisitionFrameIO {
                     if (row.image_index == failure.first) row.written_ms = -1;
                 cerr << "Image write error: " << failure.second << endl;
             }
-            // The lowest failed frame's error, known only now: it replaces the one a refused submit recorded. An
-            // error from elsewhere (the buffer check, a short buffer) came first and is kept.
-            if (output_error.empty() || writer_error) output_error = writer->first_error();
+            // The lowest failed frame's error, known only now: it replaces the one a refused submit recorded, and
+            // an error from elsewhere (the buffer check, a short buffer) recorded after a queued frame had failed.
+            // Such an error recorded before any queued frame failed came first and is kept.
+            if (writer->failed() && (output_error.empty() || writer_error)) {
+                output_error = writer->first_error();
+                output_failed = true;
+            }
         }
         const FrameClockMapping clock = frame_clock_mapping(first_latch, latch(), latch_supported);
         FrameTimingSummary summary = check_frame_timing(rows, options, clock, success);
@@ -1434,7 +1451,10 @@ struct AcquisitionFrameIO {
             string error;
             RunFolder::Failure failure;
             if (!folder.create(name, text.data(), text.size(), error, &failure)) {
-                if (failure == RunFolder::Failure::taken && output_error.empty()) output_error = error;
+                if (failure == RunFolder::Failure::taken && output_error.empty()) {
+                    output_error = error;
+                    output_failed = true;
+                }
                 cerr << "Warning: cannot write the " << label << ": " << error << endl;
             }
         };
@@ -1450,7 +1470,7 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                    const RunFolder& folder,
                    const vector<ScanFrameCommand>& commands,
                    FrameLoopOptions options, int bytes_per_pixel, int cv_type, const string& pixel_format_str,
-                   FrameFormat frame_format, size_t& frames, string& error)
+                   FrameFormat frame_format, size_t& frames, string& error, bool& output_failed)
 {
     cout << "Starting acquisition..." << endl;
     double exposure_us;
@@ -1478,6 +1498,7 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
     const bool complete = run_frame_loop(commands.size(), options, io, timing);
     frames = io.frames;
     error = io.output_error;
+    output_failed = io.output_failed;
     return complete && error.empty();
 }
 
@@ -1486,7 +1507,7 @@ bool AcquireIntensityRef(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                          const RunFolder& folder, int dimROI,
                          int offsetROI_X, int offsetROI_Y,
                          const string& pixel_format_str, int settle_ms,
-                         int bytes_per_pixel, int cv_type, string& write_error)
+                         int bytes_per_pixel, int cv_type, string& write_error, bool& output_failed)
 {
     if (StopRequested()) return false;
     if (!MoveFsm(DAC_tiptilt, 0, 8, "for the intensity reference")) return false;
@@ -1538,6 +1559,7 @@ bool AcquireIntensityRef(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
     } catch (const std::exception& error) {
         write_error = acquisition_protocol::diagnosticWord(folder.path() + "/Intensite_ref.pgm") + ": " + error.what();
     }
+    output_failed = true; // write_error names the reference file.
     cerr << "Failed to write reference intensity: " << write_error << endl;
     return false;
 }
