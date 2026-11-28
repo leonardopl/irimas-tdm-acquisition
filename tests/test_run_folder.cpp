@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <ftw.h>
@@ -186,6 +187,45 @@ void failed_writes()
     assert(get(scratch.path + "/table.csv") == "final sentinel");
     assert(get(scratch.path + "/table.csv.tmp") == "temporary sentinel");
 }
+
+// create() with times: the frame's time goes to the file it wrote, through its descriptor.
+void frame_times()
+{
+    Scratch scratch;
+    RunFolder folder(scratch.path);
+    const struct timespec frame = {1764288000, 123456789}; // Not now: the file's own times would differ.
+    const struct timespec times[2] = {frame, frame};
+    std::string error = "old error";
+    RunFolder::Failure kind = RunFolder::Failure::taken;
+    struct stat info;
+    assert(folder.create("i000.jxl", "frame", 5, error, &kind, times) && error.empty() && kind == RunFolder::Failure::none);
+    assert(lstat((scratch.path + "/i000.jxl").c_str(), &info) == 0 && get(scratch.path + "/i000.jxl") == "frame");
+    assert(info.st_mtim.tv_sec == frame.tv_sec && info.st_mtim.tv_nsec == frame.tv_nsec &&
+           info.st_atim.tv_sec == frame.tv_sec && info.st_atim.tv_nsec == frame.tv_nsec);
+    // Without times the file keeps the time of its write.
+    assert(folder.create("plain", "frame", 5, error, &kind) && lstat((scratch.path + "/plain").c_str(), &info) == 0);
+    assert(info.st_mtim.tv_sec > frame.tv_sec + 1);
+    // A time that cannot be set fails the call like a write failure, by name; the written file stays for the cleanup.
+    const struct timespec bad[2] = {{frame.tv_sec, 2000000000}, {frame.tv_sec, 2000000000}}; // No such nanosecond.
+    assert(!folder.create("i001.jxl", "frame", 5, error, &kind, bad) && kind == RunFolder::Failure::io);
+    assert(error == acquisition_protocol::diagnosticWord(scratch.path + "/i001.jxl") + ": cannot set the frame time: " +
+                    std::strerror(EINVAL));
+    assert(get(scratch.path + "/i001.jxl") == "frame");
+    // A taken name is refused before any time is set.
+    assert(!folder.create("i000.jxl", "again", 5, error, &kind, times) && kind == RunFolder::Failure::taken);
+    // The name replaced between the write and the time: the time goes to the file written, wherever its name went,
+    // and the entry now under the name keeps its own.
+    const std::string name = scratch.path + "/i002.jxl", moved = scratch.path + "/moved.jxl";
+    folder.before_times_for_test([&]() {
+        assert(rename(name.c_str(), moved.c_str()) == 0);
+        put(name, "replacement sentinel");
+    });
+    assert(folder.create("i002.jxl", "frame", 5, error, &kind, times));
+    folder.before_times_for_test(std::function<void()>());
+    assert(lstat(moved.c_str(), &info) == 0 && get(moved) == "frame" &&
+           info.st_mtim.tv_sec == frame.tv_sec && info.st_mtim.tv_nsec == frame.tv_nsec);
+    assert(lstat(name.c_str(), &info) == 0 && get(name) == "replacement sentinel" && info.st_mtim.tv_sec > frame.tv_sec + 1);
+}
 }
 
 int main()
@@ -197,5 +237,7 @@ int main()
         replaced_folder(fallback);
     }
     failed_writes();
-    std::cout << "RunFolder: 21 taken-name refusals, short-write failures, modes, fallback and directory replacement passed.\n";
+    frame_times();
+    std::cout << "RunFolder: 21 taken-name refusals, short-write failures, modes, fallback, directory replacement and "
+                 "frame times passed.\n";
 }

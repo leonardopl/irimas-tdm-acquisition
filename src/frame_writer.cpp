@@ -22,8 +22,12 @@ FrameWriter::FrameWriter(std::size_t workers, std::size_t max_bytes, Encode enco
     sigaddset(&stop_signals, SIGTERM);
     const bool masked = pthread_sigmask(SIG_BLOCK, &stop_signals, &previous) == 0;
     try {
-        for (std::size_t i = 0; i < std::max<std::size_t>(workers, 1); ++i)
-            threads_.push_back(std::thread(&FrameWriter::work, this));
+        // Room for every handle first: growing the vector around a started thread could throw with that thread
+        // joinable in a temporary, which terminates the program.
+        const std::size_t count = std::max<std::size_t>(workers, 1);
+        threads_.reserve(count);
+        for (std::size_t i = 0; i < count; ++i)
+            threads_.emplace_back(&FrameWriter::work, this);
     } catch (...) {
         if (masked) pthread_sigmask(SIG_SETMASK, &previous, NULL);
         stop();
@@ -57,9 +61,9 @@ bool FrameWriter::submit(FrameJob job)
         return !failures_.empty() || unfinished_ == 0 || (bytes <= max_bytes_ && held_bytes_ <= max_bytes_ - bytes);
     });
     if (!failures_.empty()) return false;
+    queue_.push_back(std::move(job)); // May throw: the counters, which only a worker's job releases, come after.
     held_bytes_ += bytes;
     ++unfinished_;
-    queue_.push_back(std::move(job));
     lock.unlock();
     work_.notify_one();
     return true;

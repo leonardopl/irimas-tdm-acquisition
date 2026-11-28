@@ -301,6 +301,23 @@ string read_config_value(const string& token, const string& file_path)
 
 } // namespace
 
+bool config_has_key(const string& key, const string& file_path)
+{
+    static const char* const blanks = " \t\r";
+    ifstream file(file_path.c_str(), ios::in);
+    string line;
+    while (getline(file, line)) {
+        const string text = line.substr(0, line.find('#'));
+        const size_t begin = text.find_first_not_of(blanks);
+        if (begin == string::npos)
+            continue;
+        const size_t end = text.find_first_of(blanks, begin);
+        if (text.compare(begin, (end == string::npos ? text.size() : end) - begin, key) == 0)
+            return true;
+    }
+    return false;
+}
+
 // Extract a string value for the given key from a config file
 string extract_string(std::string token, std::string file_path)
 {

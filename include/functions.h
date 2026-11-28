@@ -32,6 +32,9 @@ float write_val(string token, float token_value, string file_path);
 string extract_string(string token,  string file_path);
 float get_val(const string& key, const string& file_path, const map<string, string>& overrides);
 string get_string(const string& key, const string& file_path, const map<string, string>& overrides);
+// True when a line of the file starts with the key (its first word, as extract_string reads it), with or without a
+// value: tells a key written without a value from an absent one, which both read as "". False without the file.
+bool config_has_key(const string& key, const string& file_path);
 // get_val in double precision: false when the key has no value (value untouched); a value that is not entirely a
 // finite number reads as NaN.
 bool get_double(const string& key, const string& file_path, const map<string, string>& overrides, double& value);

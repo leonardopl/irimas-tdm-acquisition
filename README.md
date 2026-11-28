@@ -101,7 +101,7 @@ Acquisition parameters in `acquisition.conf` (or legacy `config_manip.txt`):
 | FSM_SETTLE_MS | Delay between a DAC command and its software-triggered exposure. If omitted, the generated schedule uses 5 ms when every consecutive command step is at most 0.75 V and 95 % of them at most 0.5 V, 10 ms up to 1.0 V, otherwise 100 ms. |
 | FSM_OVERLAP | 0 (default): sequential acquisition; 1: overlap the next mirror move and previous image write with the current frame transfer. Other values are errors. |
 | FSM_OVERLAP_MARGIN_US | Exposure guard added before the next mirror move, in microseconds (default 500; integer range 0-100000). |
-| FRAME_FORMAT | `jxl` (default, also when absent): the frames are written as lossless JPEG XL, `iNNN.jxl` (see "Frame files"). `pgm`: uncompressed `iNNN.pgm`, written inside the frame loop as before. Other values are errors, refused before the folder is cleared. |
+| FRAME_FORMAT | `jxl` (default, also when absent): the frames are written as lossless JPEG XL, `iNNN.jxl` (see "Frame files"). `pgm`: uncompressed `iNNN.pgm`, written inside the frame loop as before. Other values are errors, refused before the folder is cleared; so is the key given without a value (`--FRAME_FORMAT ""`, a config line with the key alone): only an absent key means the default. |
 | SCAN_SEED | Optional unsigned seed used to reproduce RANDOM_POLAR schedules |
 | FSM_SCHEDULE | Command line only (`--FSM_SCHEDULE path`, the GUI's one-shot probe field): an FSM schedule (below) that replaces the scan pattern and NB_HOLO for that run. A key in acquisition.conf is ignored. |
 
@@ -172,8 +172,17 @@ ends only when every queued frame is on disk, also after Ctrl+C, a stop or a
 failure: the timing files, the `frames` count and the exit status come after that. A frame that could not
 be encoded or written fails the run with its error like a failed PGM write; the
 scan stops at the next frame, the frames already queued are still written, and
-`frames` counts the files written. A process that is killed loses the frames still
+`frames` counts the files written. When several frames failed, the run's error is
+that of the lowest frame index. A process that is killed loses the frames still
 in the queue (one frame at most with `pgm`).
+
+In both formats each camera buffer is checked before its frame is stored: its pixel
+format must be the run's `PIXEL_FORMAT` (a camera that refused the format only
+prints `Error setting pixel format`, and a one-shot run does not read it back) and
+its rows must not be padded. Otherwise the frame fails like a failed write, with
+`camera buffer is <format>, the run asked for <PIXEL_FORMAT>` or `camera rows are
+padded by N bytes`, and the scan stops: nothing is stored with the wrong depth or
+with shifted rows.
 
 Each file is a JPEG XL container holding one frame and, before the codestream, an
 uncompressed `pgmh` box with the exact header OpenCV writes for that frame as PGM
@@ -186,8 +195,8 @@ compares them): change both together.
 
 A JPEG XL frame's modification time (and access time) is the wall-clock time the
 frame left the camera buffer, taken in the frame loop before any wait on a full
-queue and set on the file after the write; it is not the time a writer thread
-finished it. It therefore means what a PGM frame's does, and increases with the
+queue and set on the file after the write, through the descriptor it was written
+with (never by name); it is not the time a writer thread finished it. It therefore means what a PGM frame's does, and increases with the
 frame index: the qwlsi-gui application's phase-scale drift model and research
 tools read frame times from it, and the application's compress and restore keep
 these times. A frame whose time cannot be set fails like a failed write.
@@ -475,7 +484,9 @@ In both modes SIGINT and SIGTERM only set a stop flag. The frame loop saves the
 current frame, returns its buffers, stops its stream and writes partial timing;
 the reference capture checks the flag between steps. Normal cleanup restores free
 run, closes the camera, parks at 0 V and releases the LabJack. A stopped run exits
-with status 1, matching the former SIGINT behavior. The existing 5 s buffer wait
+with status 1, matching the former SIGINT behavior; its error is `acquisition
+stopped`, or `acquisition stopped; <error>` when a frame or an output file also
+failed (a queued JPEG XL frame can fail while the stopped run finishes writing). The existing 5 s buffer wait
 and the current frame's exposure/settle can delay the stop.
 
 In session mode stdin EOF, including an incomplete last line, requests the same

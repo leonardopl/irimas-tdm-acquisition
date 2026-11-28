@@ -44,7 +44,8 @@ public:
     FrameWriter& operator=(const FrameWriter&) = delete;
 
     // Blocks while the pixel bytes held (queued, being encoded or being written) plus this job's exceed max_bytes;
-    // a job is always admitted when nothing is held. False, without queueing, once any job has failed.
+    // a job is always admitted when nothing is held. False, without queueing, once any job has failed. A queue that
+    // cannot grow throws (std::bad_alloc) with nothing queued or counted: drain() still returns.
     bool submit(FrameJob job);
     // Returns when every submitted job has finished (written or failed).
     void drain();

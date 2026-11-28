@@ -110,6 +110,12 @@ static void ParkFsm(Ljack_DAC* dac)
 // FRAME_FORMAT: how the hologram frames iNNN are stored. Intensite_ref.pgm is always PGM.
 enum class FrameFormat { jxl, pgm };
 
+// What a run that did not finish reports when nothing names a cause. A stop replaces the last two; an error that
+// names a frame or an output is kept beside it (runOnce).
+static const char* const acquisition_stopped = "acquisition stopped";
+static const char* const hologram_incomplete = "hologram acquisition did not complete";
+static const char* const reference_incomplete = "reference acquisition did not complete";
+
 // Function Prototypes
 struct CameraIdentity { string identity, device_id, serial, model, vendor; };
 ArvCamera* SelectAndConnectCamera(const string& wanted, bool session, CameraIdentity& identity);
@@ -121,8 +127,8 @@ bool ConfigureSoftwareTrigger(ArvCamera* camera);
 bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                    const RunFolder& folder,
                    const vector<ScanFrameCommand>& commands,
-                   FrameLoopOptions options, int bytes_per_pixel, int cv_type, FrameFormat frame_format,
-                   size_t& frames, string& error);
+                   FrameLoopOptions options, int bytes_per_pixel, int cv_type, const string& pixel_format_str,
+                   FrameFormat frame_format, size_t& frames, string& error);
 bool AcquireIntensityRef(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                          const RunFolder& folder, int dimROI,
                          int offsetROI_X, int offsetROI_Y,
@@ -245,8 +251,11 @@ struct RunConfig {
             return false;
         }
         // Absent: lossless JPEG XL, encoded off the frame loop. pgm keeps the uncompressed frames written in the loop.
+        // Only an absent key is the default: a key given without a value (--FRAME_FORMAT "", a bare config line) is
+        // refused like any other value that is neither format.
         const string frame_format_value = get_string("FRAME_FORMAT", manip_config_path, args);
-        if (frame_format_value.empty() || frame_format_value == "jxl")
+        const bool frame_format_given = args.count("FRAME_FORMAT") || config_has_key("FRAME_FORMAT", manip_config_path);
+        if (frame_format_value == "jxl" || (frame_format_value.empty() && !frame_format_given))
             frame_format = FrameFormat::jxl;
         else if (frame_format_value == "pgm")
             frame_format = FrameFormat::pgm;
@@ -507,20 +516,25 @@ static RunResult runOnce(const map<string, string>& args, Connection& connection
     RunResult result;
     try {
         if (!AcquireImages(connection.camera, connection.dac.get(), folder, c.frame_commands,
-                           c.frame_loop_options, c.bytes_per_pixel, c.cv_type, c.frame_format, result.frames, error))
-            throw runtime_error(error.empty() ? "hologram acquisition did not complete" : error);
+                           c.frame_loop_options, c.bytes_per_pixel, c.cv_type, c.pixel_format_str, c.frame_format,
+                           result.frames, error))
+            throw runtime_error(error.empty() ? hologram_incomplete : error);
         if (c.b_AmpliRef == 1 && !c.fsm_schedule)
             if (!AcquireIntensityRef(connection.camera, connection.dac.get(), folder, c.dimROI,
                                      c.offsetROI_X, c.offsetROI_Y, c.pixel_format_str,
                                      c.fsm_settle_ms, c.bytes_per_pixel, c.cv_type, error))
-                throw runtime_error(error.empty() ? "reference acquisition did not complete" : error);
+                throw runtime_error(error.empty() ? reference_incomplete : error);
     } catch (const exception& e) {
         result.status = -1;
         result.error = e.what();
     }
     if (StopRequested()) {
         result.status = 1; // The original SIGINT handler exited with 1.
-        result.error = "acquisition stopped";
+        // A frame or output that failed stays named beside the stop: a queued frame can fail while the stopped run
+        // drains, and DONE would otherwise lose its file name and cause.
+        const bool named = !result.error.empty() && result.error != hologram_incomplete &&
+                           result.error != reference_incomplete && result.error != acquisition_stopped;
+        result.error = named ? string(acquisition_stopped) + "; " + result.error : string(acquisition_stopped);
     }
     return result;
 }
@@ -1135,6 +1149,44 @@ static bool ReadFixedExposure(ArvCamera* camera, double& exposure_us, bool overl
     return true;
 }
 
+// PIXEL_FORMAT (RunConfig accepts these three names) as the code a camera buffer carries; 0 for another name.
+static ArvPixelFormat RequestedPixelFormat(const string& name)
+{
+    return name == "Mono8" ? ARV_PIXEL_FORMAT_MONO_8 : name == "Mono12" ? ARV_PIXEL_FORMAT_MONO_12 :
+           name == "Mono16" ? ARV_PIXEL_FORMAT_MONO_16 : static_cast<ArvPixelFormat>(0);
+}
+
+static string PixelFormatName(ArvPixelFormat format)
+{
+    switch (format) {
+        case ARV_PIXEL_FORMAT_MONO_8: return "Mono8";
+        case ARV_PIXEL_FORMAT_MONO_10: return "Mono10";
+        case ARV_PIXEL_FORMAT_MONO_12: return "Mono12";
+        case ARV_PIXEL_FORMAT_MONO_12_PACKED: return "Mono12Packed";
+        case ARV_PIXEL_FORMAT_MONO_14: return "Mono14";
+        case ARV_PIXEL_FORMAT_MONO_16: return "Mono16";
+        default: return cv::format("0x%08x", static_cast<unsigned>(format));
+    }
+}
+
+// A frame is stored as width x height samples of the requested format, the rows one after the other. A buffer in
+// another format (ConfigureCamera only prints a refused format, and a one-shot run does not read it back) or with
+// padded rows would be saved with wrong pixel values under a valid name: false, with the frame's error.
+// file: the frame's quoted path (diagnosticWord).
+static bool FrameBufferMatches(ArvPixelFormat actual, int padding_x, const string& requested, const string& file,
+                               string& error)
+{
+    if (actual != RequestedPixelFormat(requested)) {
+        error = file + ": camera buffer is " + PixelFormatName(actual) + ", the run asked for " + requested;
+        return false;
+    }
+    if (padding_x != 0) {
+        error = file + ": camera rows are padded by " + to_string(padding_x) + " bytes";
+        return false;
+    }
+    return true;
+}
+
 // The adapter keeps Aravis, LabJack and OpenCV out of the testable frame order.
 struct AcquisitionFrameIO {
     typedef ArvBuffer* Buffer;
@@ -1147,8 +1199,11 @@ struct AcquisitionFrameIO {
     const vector<ScanFrameCommand>& commands;
     FrameLoopOptions options;
     int bytes_per_pixel, cv_type;
+    const string pixel_format; // The run's PIXEL_FORMAT: every frame's buffer is checked against it.
     // JPEG XL only: frames are copied out of the camera buffer and encoded and written on these threads.
     unique_ptr<FrameWriter> writer;
+    // output_error is the writer's (a refused submit recorded it): finish() replaces it by the final first error.
+    bool writer_error = false;
     const std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
     bool latch_supported;
     FrameClockLatch first_latch;
@@ -1159,9 +1214,9 @@ struct AcquisitionFrameIO {
 
     AcquisitionFrameIO(ArvCamera* camera_, ArvStream* stream_, Ljack_DAC* dac_, const RunFolder& folder_,
                        const vector<ScanFrameCommand>& commands_, FrameLoopOptions options_, int bytes, int type,
-                       FrameFormat frame_format)
+                       const string& pixel_format_, FrameFormat frame_format)
         : camera(camera_), stream(stream_), dac(dac_), folder(folder_), commands(commands_),
-          options(options_), bytes_per_pixel(bytes), cv_type(type)
+          options(options_), bytes_per_pixel(bytes), cv_type(type), pixel_format(pixel_format_)
     {
         if (frame_format == FrameFormat::jxl) {
             const RunFolder* target = &folder; // RunFolder::create is openat on the held descriptor: thread-safe.
@@ -1174,18 +1229,12 @@ struct AcquisitionFrameIO {
                     return false;
                 },
                 [target](const FrameJob& job, const vector<unsigned char>& bytes, string& error) {
-                    if (!target->create(job.name, bytes.data(), bytes.size(), error))
-                        return false;
                     // The file's times are the moment the frame left the camera buffer, as a PGM frame's are: the
                     // qwlsi-gui app and research tools read frame times from them. Without this they would be the
-                    // end of the encode, late and out of index order between the workers.
+                    // end of the encode, late and out of index order between the workers. Set through the file's
+                    // descriptor, before it is closed: a frame whose time cannot be set fails like a failed write.
                     const struct timespec times[2] = {job.time, job.time};
-                    if (utimensat(target->fd(), job.name.c_str(), times, AT_SYMLINK_NOFOLLOW) == 0)
-                        return true;
-                    const int code = errno;
-                    error = acquisition_protocol::diagnosticWord(target->path() + "/" + job.name) +
-                            ": cannot set the frame time: " + strerror(code);
-                    return false;
+                    return target->create(job.name, bytes.data(), bytes.size(), error, NULL, times);
                 }, frame_writer_nice));
         }
         ArvDevice* device = arv_camera_get_device(camera);
@@ -1266,11 +1315,25 @@ struct AcquisitionFrameIO {
         }
         return true;
     }
+    // Both formats, before the frame is written or queued: false, with the run's error, when the buffer is not what
+    // the run stores (FrameBufferMatches). The scan stops, as for a failed write.
+    bool stored_as_requested(Buffer buffer, const string& name) {
+        gint padding_x = 0, padding_y = 0; // Padding after the last row is not copied.
+        arv_buffer_get_image_padding(buffer, &padding_x, &padding_y);
+        string error;
+        if (FrameBufferMatches(arv_buffer_get_image_pixel_format(buffer), padding_x, pixel_format,
+                               acquisition_protocol::diagnosticWord(folder.path() + "/" + name), error))
+            return true;
+        output_error = error;
+        cerr << "Image write error: " << output_error << endl;
+        return false;
+    }
     // JPEG XL: the pixels are copied and queued; the camera buffer is no longer needed when this returns. A full
     // queue blocks here until a frame is on disk. False once a queued frame has failed: the scan stops, as for a
     // failed PGM write, and finish() reports every failure.
     bool queue(size_t k, Buffer buffer) {
         const string name = format("i%03zu.jxl", k);
+        if (!stored_as_requested(buffer, name)) return false;
         try {
             size_t data_size = 0;
             const void* data = arv_buffer_get_image_data(buffer, &data_size);
@@ -1287,7 +1350,10 @@ struct AcquisitionFrameIO {
                 clock_gettime(CLOCK_REALTIME, &job.time); // The frame's file time: before any wait on a full queue.
                 if (writer->submit(std::move(job)))
                     return true;
-                if (output_error.empty()) output_error = writer->first_error();
+                if (output_error.empty()) {
+                    output_error = writer->first_error(); // Provisional: a lower frame can still fail (finish()).
+                    writer_error = true;
+                }
                 return false;
             }
             output_error = acquisition_protocol::diagnosticWord(folder.path() + "/" + name) +
@@ -1302,6 +1368,7 @@ struct AcquisitionFrameIO {
         if (writer) return queue(k, buffer);
         // The camera buffer stays held until encoding and the complete write return.
         const string name = format("i%03zu.pgm", k);
+        if (!stored_as_requested(buffer, name)) return false;
         try {
             size_t data_size;
             const void* data = arv_buffer_get_image_data(buffer, &data_size);
@@ -1344,7 +1411,9 @@ struct AcquisitionFrameIO {
                     if (row.image_index == failure.first) row.written_ms = -1;
                 cerr << "Image write error: " << failure.second << endl;
             }
-            if (output_error.empty()) output_error = writer->first_error();
+            // The lowest failed frame's error, known only now: it replaces the one a refused submit recorded. An
+            // error from elsewhere (the buffer check, a short buffer) came first and is kept.
+            if (output_error.empty() || writer_error) output_error = writer->first_error();
         }
         const FrameClockMapping clock = frame_clock_mapping(first_latch, latch(), latch_supported);
         FrameTimingSummary summary = check_frame_timing(rows, options, clock, success);
@@ -1360,7 +1429,7 @@ struct AcquisitionFrameIO {
         if (summary.latch_uncertain)
             cerr << "Warning: latch_uncertain; latch checks are inconclusive" << endl;
         // Preserve the first scan failure; a taken timing name fails an otherwise completed run.
-        if (!success && output_error.empty()) output_error = "hologram acquisition did not complete";
+        if (!success && output_error.empty()) output_error = hologram_incomplete;
         auto timing_output = [&](const string& name, const char* label, const string& text) {
             string error;
             RunFolder::Failure failure;
@@ -1380,8 +1449,8 @@ struct AcquisitionFrameIO {
 bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                    const RunFolder& folder,
                    const vector<ScanFrameCommand>& commands,
-                   FrameLoopOptions options, int bytes_per_pixel, int cv_type, FrameFormat frame_format,
-                   size_t& frames, string& error)
+                   FrameLoopOptions options, int bytes_per_pixel, int cv_type, const string& pixel_format_str,
+                   FrameFormat frame_format, size_t& frames, string& error)
 {
     cout << "Starting acquisition..." << endl;
     double exposure_us;
@@ -1402,7 +1471,8 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
     unique_ptr<ArvStream, function<void(ArvStream*)>> stream_owner(stream,
         [camera](ArvStream* s) { StopAcquisition(camera, s); });
     cout << endl << "##-- Hologram Acquisition --##" << endl;
-    AcquisitionFrameIO io(camera, stream, DAC_tiptilt, folder, commands, options, bytes_per_pixel, cv_type, frame_format);
+    AcquisitionFrameIO io(camera, stream, DAC_tiptilt, folder, commands, options, bytes_per_pixel, cv_type,
+                          pixel_format_str, frame_format);
     io.first_latch = io.latch();
     vector<FrameTiming> timing;
     const bool complete = run_frame_loop(commands.size(), options, io, timing);

@@ -15,9 +15,23 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <new>
+#include <memory>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+// Allocation failures on demand: the n-th allocation this thread makes from now on throws; 0 never. Every other
+// allocation of the program (OpenCV's and libjxl's too) goes to malloc as usual.
+static thread_local long fail_allocation_in = 0;
+
+void* operator new(std::size_t size)
+{
+    if (fail_allocation_in > 0 && --fail_allocation_in == 0) throw std::bad_alloc();
+    if (void* memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
 
 namespace {
 
@@ -446,6 +460,70 @@ void check_priority_refused()
     assert(first != std::string::npos && text.find(warning, first + 1) == std::string::npos);
 }
 
+// A submit that cannot allocate its queue entry throws and leaves the writer as it was: nothing is counted as
+// unfinished or held, so drain() returns. (Counted first, the job that no worker ever gets would make drain(),
+// and with it the end of the run, wait for ever.)
+void check_submit_allocation_failure()
+{
+    Sink sink;
+    sink.gated = true; // The jobs stay queued behind the first write.
+    FrameWriter writer(1, frame_writer_max_bytes, sink.encode(), sink.write(), 19);
+    std::size_t accepted = 0, thrown = 0;
+    for (std::size_t k = 0; k < 32; ++k) {
+        FrameJob next = job(k);
+        // The queue allocates once every few entries: each submit runs with its first allocation failing.
+        fail_allocation_in = 1;
+        try {
+            const bool queued = writer.submit(std::move(next));
+            fail_allocation_in = 0;
+            assert(queued);
+            ++accepted;
+        } catch (const std::bad_alloc&) {
+            fail_allocation_in = 0;
+            ++thrown;
+        }
+    }
+    assert(thrown >= 1 && accepted >= 1 && accepted + thrown == 32);
+    sink.allow(accepted);
+    std::atomic<bool> drained(false);
+    std::thread drainer([&]() { writer.drain(); drained = true; });
+    wait_for([&]() { return drained.load(); }, "drain after a submit that could not allocate");
+    drainer.join();
+    assert(writer.written() == accepted && !writer.failed() && sink.files.size() == accepted);
+    assert(writer.submit(job(40)));
+    sink.allow(1);
+    writer.drain();
+    assert(writer.written() == accepted + 1);
+}
+
+// A pool that cannot allocate while it starts throws to its caller, whichever allocation fails; it never ends the
+// program (a started thread left joinable in a temporary would call std::terminate).
+void check_pool_allocation_failure()
+{
+    std::size_t refused = 0, built = 0;
+    for (long n = 1; n <= 16; ++n) {
+        Sink sink;
+        const FrameWriter::Encode encode = sink.encode();
+        const FrameWriter::Write write = sink.write();
+        std::unique_ptr<FrameWriter> writer;
+        fail_allocation_in = n;
+        try {
+            writer.reset(new FrameWriter(4, frame_writer_max_bytes, encode, write, 19));
+            fail_allocation_in = 0;
+            ++built;
+        } catch (const std::bad_alloc&) {
+            fail_allocation_in = 0;
+            ++refused;
+            continue;
+        }
+        for (std::size_t k = 0; k < 6; ++k) assert(writer->submit(job(k)));
+        writer->drain();
+        assert(writer->written() == 6 && sink.files.size() == 6);
+    }
+    // The handles' storage and each thread's state are allocations of the constructor: at least those fail.
+    assert(refused >= 5 && built >= 1);
+}
+
 } // namespace
 
 int main()
@@ -459,6 +537,8 @@ int main()
     check_partial_drain();
     check_oversized();
     check_priority_refused();
+    check_submit_allocation_failure();
+    check_pool_allocation_failure();
     std::printf("Frame writer and JPEG XL frame tests passed.\n");
     return 0;
 }

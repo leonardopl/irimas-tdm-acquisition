@@ -178,6 +178,15 @@ void check_inline_comments(const string& dir)
     assert(messages.str().find("EMPTY_ONLY=") == string::npos);
     assert(messages.str().find("Key EMPTY_ONLY not found in file " + path + "\n") != string::npos);
 
+    // A key written without a value reads as "" like an absent one; config_has_key tells them apart (FRAME_FORMAT
+    // refuses the first and takes its default for the second).
+    for (const char* key : {"PIXEL_FORMAT", "REPEATED", "EMPTY_ONLY", "TAB_SEPARATOR", "INDENTED", "HASH_KEY", "BARE",
+                            "EQUALS=7", "EQUALS_SPACED=", "LAST_VALUE"})
+        assert(config_has_key(key, path));
+    for (const char* key : {"MISSING", "EQUALS", "EQUALS_SPACED", "PIXEL", "PIXEL_FORMAT_", "Mono12", "#", ""})
+        assert(!config_has_key(key, path));
+    assert(!config_has_key("PIXEL_FORMAT", path + ".missing"));
+
     // CLI values bypass config cleanup, even when they contain blanks or '#'.
     const string pixel_value = " Mono16 # literal \t", settle_value = " 25 # literal ";
     map<string, string> overrides;

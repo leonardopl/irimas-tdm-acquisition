@@ -941,16 +941,28 @@ static void startupCases(Scratch& scratch, const string& identity, const string&
     }
 }
 
+// One frame of the parent's Fake camera in the given format. The caller unrefs it.
+static ArvBuffer* fakeFrame(ArvCamera* camera, ArvPixelFormat format)
+{
+    GError* error = NULL;
+    arv_camera_set_pixel_format(camera, format, &error);
+    require(!error, "Fake camera refused a pixel format");
+    ArvBuffer* buffer = arv_camera_acquisition(camera, 5000000, &error);
+    require(buffer && !error && arv_buffer_get_status(buffer) == ARV_BUFFER_STATUS_SUCCESS &&
+            arv_buffer_get_image_pixel_format(buffer) == format, "Fake camera gave no frame in the requested format");
+    return buffer;
+}
+
 static void adapterFreshness(ArvCamera* camera)
 {
     const RunFolder folder(".");
     const vector<ScanFrameCommand> commands;
     FrameLoopOptions options;
-    AcquisitionFrameIO first(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
+    AcquisitionFrameIO first(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::pgm);
     first.first_latch.valid = true; first.first_latch.camera_ns = 12345;
     first.frames = 7; first.doodle_index = 4;
     this_thread::sleep_for(chrono::milliseconds(2));
-    AcquisitionFrameIO second(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
+    AcquisitionFrameIO second(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::pgm);
     require(second.origin > first.origin && second.now_ms() < first.now_ms(), "run adapter reused the clock origin");
     require(!second.first_latch.valid && second.first_latch.camera_ns == 0 && second.frames == 0 && second.doodle_index == 0,
             "run adapter retained latch/progress state");
@@ -1010,7 +1022,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
             cout << "SKIP assertion: process can write to a 0500 directory (root/permission override); timing I/O case skipped.\n";
         } else {
             require(errno == EACCES, "timing permission probe failed for a reason other than EACCES");
-            AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
+            AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::pgm);
             const string log = finish(io, true);
             require(io.output_error.empty(), "timing I/O warning failed an otherwise completed scan");
             for (const string& label : {"frame timing", "frame timing summary"})
@@ -1026,7 +1038,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
         require(symlink(outside.c_str(), (path + "/frame_timing.csv").c_str()) == 0, "cannot plant timing symlink");
         const RunFolder folder(path);
         require(folder.fd() >= 0, "cannot open taken timing test folder");
-        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::pgm);
         finish(io, true);
         require(io.output_error.find(path + "/frame_timing.csv") != string::npos &&
                 io.output_error.find("nothing was overwritten") != string::npos, "taken timing name did not fail the scan");
@@ -1038,7 +1050,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
     {
         const RunFolder folder(scratch.directory("timing-incomplete"));
         require(folder.fd() >= 0, "cannot open incomplete timing test folder");
-        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::pgm);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::pgm);
         require(io.output_error.empty(), "fresh timing adapter retained an error");
         finish(io, false);
         require(io.output_error == "hologram acquisition did not complete", "failed scan lost its default error");
@@ -1051,7 +1063,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
         const RunFolder folder(path);
         require(folder.fd() >= 0, "cannot open JPEG XL timing test folder");
         const vector<FrameTiming> saved = rows;
-        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::jxl);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::jxl);
         require(io.writer && io.frames == 0, "JPEG XL adapter has no writer");
         auto job = [](size_t k) {
             FrameJob result;
@@ -1091,7 +1103,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
         const RunFolder folder(path);
         require(folder.fd() >= 0, "cannot open JPEG XL frame time test folder");
         const vector<FrameTiming> saved = rows;
-        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, FrameFormat::jxl);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::jxl);
         for (size_t k : {0, 1}) {
             FrameJob job;
             job.index = k; job.name = cv::format("i%03zu.jxl", k);
@@ -1130,7 +1142,7 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
         require(mkdir((path + "/i000.jxl").c_str(), 0700) == 0, "cannot block a JPEG XL frame name");
         const vector<FrameTiming> saved = rows;
         {
-            AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 2, CV_16UC1, FrameFormat::jxl);
+            AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 2, CV_16UC1, "Mono16", FrameFormat::jxl);
             vector<unsigned short> values(12 * 5);
             for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<unsigned short>(i * 1093 + 7);
             for (size_t k : {2, 0, 1}) { // Frame 0 fails; 1 may be refused if that failure is already known.
@@ -1153,6 +1165,143 @@ static void timingOutputFailures(Scratch& scratch, ArvCamera* camera)
         }
         rows = saved;
     }
+    {
+        // The first error of a run is the lowest failed frame's, known only once every queued frame has finished:
+        // frame 2 fails at once, the scan's next frame is refused with that error, and frame 0, whose encode is
+        // still running, fails after it.
+        const string path = scratch.directory("timing-jxl-first-error");
+        const RunFolder folder(path);
+        require(folder.fd() >= 0, "cannot open JPEG XL first error test folder");
+        put(path + "/i000.jxl", "taken"); put(path + "/i002.jxl", "taken");
+        const vector<FrameTiming> saved = rows;
+        ArvBuffer* buffer = fakeFrame(camera, ARV_PIXEL_FORMAT_MONO_8);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::jxl);
+        FrameJob slow;
+        slow.index = 0; slow.name = "i000.jxl";
+        slow.width = slow.height = 4096; slow.depth = 8;
+        slow.pixels.resize(4096 * 4096);
+        unsigned state = 12345; // Noise: the encode takes a few hundred milliseconds.
+        for (unsigned char& value : slow.pixels) { state = state * 1664525u + 1013904223u; value = state >> 24; }
+        clock_gettime(CLOCK_REALTIME, &slow.time);
+        FrameJob fast = slow;
+        fast.index = 2; fast.name = "i002.jxl";
+        fast.width = 8; fast.height = 4; fast.pixels.assign(32, 7);
+        require(io.writer->submit(std::move(slow)) && io.writer->submit(std::move(fast)), "JPEG XL job refused before any failure");
+        const auto deadline = chrono::steady_clock::now() + chrono::seconds(20);
+        while (!io.writer->failed()) {
+            require(chrono::steady_clock::now() < deadline, "the taken JPEG XL frame name did not fail");
+            this_thread::sleep_for(chrono::milliseconds(1));
+        }
+        require(!io.write(1, buffer), "a frame was queued after a failed one");
+        // Frame 2's error on any ordinary run; frame 0's already if its encode was that fast. Either is valid here.
+        const string provisional = io.output_error;
+        require(provisional.find("refusing to write \"" + path + "/i00") == 0, "a refused frame did not record the writer's error");
+        g_object_unref(buffer);
+        finish(io, true);
+        require(io.output_error.find("refusing to write \"" + path + "/i000.jxl\"") == 0,
+                "the run's error is not its lowest failed frame's: " + io.output_error + " (was " + provisional + ")");
+        require(io.frames == 0 && rows[0].written_ms == -1 && rows[2].written_ms == -1 && rows[1].written_ms == saved[1].written_ms,
+                "failed JPEG XL frames were not all marked");
+        rows = saved;
+    }
+    {
+        // An error that did not come from the writer (here the buffer check) is the run's, whatever fails later in the queue.
+        const string path = scratch.directory("timing-jxl-own-error");
+        const RunFolder folder(path);
+        require(folder.fd() >= 0, "cannot open JPEG XL own error test folder");
+        put(path + "/i000.jxl", "taken");
+        const vector<FrameTiming> saved = rows;
+        ArvBuffer* buffer = fakeFrame(camera, ARV_PIXEL_FORMAT_MONO_16);
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", FrameFormat::jxl);
+        require(!io.write(1, buffer), "a Mono16 buffer was queued for a Mono8 run");
+        g_object_unref(buffer);
+        const string check = "\"" + path + "/i001.jxl\": camera buffer is Mono16, the run asked for Mono8";
+        require(io.output_error == check, "wrong buffer format error: " + io.output_error);
+        FrameJob job;
+        job.index = 0; job.name = "i000.jxl";
+        job.width = 8; job.height = 4; job.depth = 8;
+        job.pixels.assign(32, 9);
+        clock_gettime(CLOCK_REALTIME, &job.time);
+        require(io.writer->submit(std::move(job)), "JPEG XL job refused before any failure");
+        const string log = finish(io, false);
+        require(io.output_error == check && rows[0].written_ms == -1 &&
+                log.find("Image write error: refusing to write \"" + path + "/i000.jxl\"") != string::npos,
+                "a later writer failure replaced the run's first error: " + io.output_error);
+        rows = saved;
+    }
+}
+
+// Both frame paths check the camera buffer before storing it: its pixel format is the run's and its rows are not
+// padded. Padding cannot be had from the Fake camera: its message is checked on the helper alone.
+static void bufferChecks(Scratch& scratch, ArvCamera* camera)
+{
+    const string file = "\"/run/i004.jxl\"";
+    string error;
+    require(FrameBufferMatches(ARV_PIXEL_FORMAT_MONO_8, 0, "Mono8", file, error) &&
+            FrameBufferMatches(ARV_PIXEL_FORMAT_MONO_12, 0, "Mono12", file, error) &&
+            FrameBufferMatches(ARV_PIXEL_FORMAT_MONO_16, 0, "Mono16", file, error) && error.empty(),
+            "a buffer in the requested format was refused: " + error);
+    struct Case { ArvPixelFormat actual; int padding; const char* requested; const char* message; };
+    const Case cases[] = {
+        {ARV_PIXEL_FORMAT_MONO_16, 0, "Mono8", ": camera buffer is Mono16, the run asked for Mono8"},
+        {ARV_PIXEL_FORMAT_MONO_8, 0, "Mono12", ": camera buffer is Mono8, the run asked for Mono12"},
+        {ARV_PIXEL_FORMAT_MONO_8, 0, "Mono16", ": camera buffer is Mono8, the run asked for Mono16"},
+        // Same container, other values: 12 significant bits are not 16.
+        {ARV_PIXEL_FORMAT_MONO_12, 0, "Mono16", ": camera buffer is Mono12, the run asked for Mono16"},
+        {ARV_PIXEL_FORMAT_MONO_16, 0, "Mono12", ": camera buffer is Mono16, the run asked for Mono12"},
+        {ARV_PIXEL_FORMAT_MONO_12_PACKED, 0, "Mono12", ": camera buffer is Mono12Packed, the run asked for Mono12"},
+        {ARV_PIXEL_FORMAT_BAYER_GR_8, 0, "Mono8", ": camera buffer is 0x01080008, the run asked for Mono8"},
+        {ARV_PIXEL_FORMAT_MONO_8, 0, "Mono10", ": camera buffer is Mono8, the run asked for Mono10"}, // Not a format the program stores.
+        {ARV_PIXEL_FORMAT_MONO_8, 1, "Mono8", ": camera rows are padded by 1 bytes"},
+        {ARV_PIXEL_FORMAT_MONO_16, 6, "Mono16", ": camera rows are padded by 6 bytes"},
+        {ARV_PIXEL_FORMAT_MONO_16, 2, "Mono8", ": camera buffer is Mono16, the run asked for Mono8"},
+    };
+    for (const Case& test : cases)
+        require(!FrameBufferMatches(test.actual, test.padding, test.requested, file, error) && error == file + test.message,
+                string("buffer check: expected") + test.message + ", got " + error);
+
+    // Real buffers: a matching one is stored as before by both paths, one in another format by neither.
+    const vector<ScanFrameCommand> commands;
+    const FrameLoopOptions options;
+    const string path = scratch.directory("buffer-checks");
+    const RunFolder folder(path);
+    require(folder.fd() >= 0, "cannot open buffer check test folder");
+    ArvBuffer* mono8 = fakeFrame(camera, ARV_PIXEL_FORMAT_MONO_8);
+    ArvBuffer* mono16 = fakeFrame(camera, ARV_PIXEL_FORMAT_MONO_16);
+    gint padding_x = -1, padding_y = -1;
+    arv_buffer_get_image_padding(mono8, &padding_x, &padding_y);
+    require(padding_x == 0, "Fake rows are padded; extend the fixture");
+    const int width = arv_buffer_get_image_width(mono8), height = arv_buffer_get_image_height(mono8);
+    size_t size = 0;
+    const cv::Mat frame(height, width, CV_8UC1, const_cast<void*>(arv_buffer_get_image_data(mono8, &size)));
+    require(size >= static_cast<size_t>(width) * height && cv::norm(frame, cv::NORM_INF) > 0, "Fake frame is empty; extend the fixture");
+    for (FrameFormat frame_format : {FrameFormat::pgm, FrameFormat::jxl}) {
+        const string extension = frame_format == FrameFormat::pgm ? ".pgm" : ".jxl";
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 1, CV_8UC1, "Mono8", frame_format);
+        require(io.write(0, mono8) && io.output_error.empty(), "a Mono8 buffer was refused by a Mono8 run: " + io.output_error);
+        if (io.writer) io.writer->drain();
+        vector<uchar> encoded;
+        require(imencode(".pgm", frame, encoded), "cannot encode the reference frame");
+        if (frame_format == FrameFormat::pgm)
+            require(contents(path + "/i000.pgm") == string(encoded.begin(), encoded.end()), "PGM frame bytes changed");
+        else
+            require(cv::norm(jxlFrame(path + "/i000.jxl"), frame, cv::NORM_INF) == 0, "JPEG XL frame differs from the buffer");
+        require(!io.write(1, mono16), "a Mono16 buffer was stored by a Mono8 run");
+        require(io.output_error == "\"" + path + "/i001" + extension + "\": camera buffer is Mono16, the run asked for Mono8",
+                "wrong buffer format error: " + io.output_error);
+        if (io.writer) io.writer->drain();
+        require(!exists(path + "/i001" + extension) && (!io.writer || !io.writer->failed()), "a refused buffer reached the folder");
+    }
+    {
+        // The 16-bit direction: a Mono8 buffer holds half the bytes a Mono16 frame is read as.
+        AcquisitionFrameIO io(camera, NULL, NULL, folder, commands, options, 2, CV_16UC1, "Mono16", FrameFormat::pgm);
+        require(!io.write(2, mono8) && io.output_error == "\"" + path + "/i002.pgm\": camera buffer is Mono8, the run asked for Mono16" &&
+                !exists(path + "/i002.pgm"), "a Mono8 buffer was stored by a Mono16 run: " + io.output_error);
+        require(io.write(3, mono16) && io.output_error.empty() && imread(path + "/i003.pgm", IMREAD_UNCHANGED).type() == CV_16UC1,
+                "a Mono16 buffer was refused by a Mono16 run: " + io.output_error);
+    }
+    require(files(path) == (set<string>{"i000.pgm", "i000.jxl", "i003.pgm"}), "buffer checks left unexpected files");
+    g_object_unref(mono8); g_object_unref(mono16);
 }
 
 // The default frame format: lossless JPEG XL frames written by the worker threads (FRAME_FORMAT absent or jxl).
@@ -1233,7 +1382,8 @@ static void jxlFrames(Scratch& scratch, const string& identity, const string& de
         child.send(run(folder, 4)); done(child, 0, 4);
         outputs(folder, 4, 32, false, CV_8UC1, {}, true);
         // An unknown format is refused before the folder is cleared or anything moves.
-        for (const string& bad : {"bad", "JXL", "png"}) {
+        // An empty value is a value: only an absent key means the default.
+        for (const string& bad : {"bad", "JXL", "png", ""}) {
             const string before = contents(child.audit), frame = contents(folder + "/i003.jxl");
             const set<string> entries = files(folder);
             auto command = run(folder); command.insert(command.end(), {"--FRAME_FORMAT", bad});
@@ -1309,15 +1459,17 @@ static void jxlFrames(Scratch& scratch, const string& identity, const string& de
         int written = 0;
         for (const auto& name : files(folder))
             if (name.size() == 8 && name.substr(4) == ".jxl" && name != "i001.jxl") { jxlFrame(folder + "/" + name); ++written; }
-        // 20 ms a frame: the failure is known long before the last frame, so the scan stopped early.
-        require(frames == written && frames >= 1 && frames < 5, "DONE frames is not the number of JPEG XL frames on disk");
+        // The scan stops at the first frame queued after the failure is known; when a writer thread gets to frame 1
+        // is not the test's to say, so every frame may have been queued (the writer's own test covers the refusal).
+        require(frames == written && frames >= 1 && frames <= 5 && !exists(folder + "/i006.jxl"),
+                "DONE frames is not the number of JPEG XL frames on disk");
         vector<FrameTiming> rows;
         string error;
         int settle;
         require(read_frame_timing_csv(folder + "/frame_timing.csv", rows, settle, error), "timing of the failed run missing: " + error);
         int marked = 0;
         for (const FrameTiming& row : rows) marked += row.written_ms >= 0;
-        require(rows.size() >= 2 && rows.size() < 6 && rows[0].written_ms >= 0 && rows[1].written_ms == -1 && marked == frames,
+        require(rows.size() >= 2 && rows.size() <= 6 && rows[0].written_ms >= 0 && rows[1].written_ms == -1 && marked == frames,
                 "frame_timing.csv does not mark the failed JPEG XL frame");
         require(contents(child.log).find("Image write error: refusing to write \"" + folder + "/i001.jxl\"") != string::npos,
                 "the JPEG XL write failure was not printed");
@@ -1327,6 +1479,86 @@ static void jxlFrames(Scratch& scratch, const string& identity, const string& de
         require(contents(outside) == "outside content", "re-run wrote through the planted symlink");
         child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
         require(child.wait() == 0, "JPEG XL write failure poisoned the session"); child.cleaned();
+    }
+    {
+        // A stop while a queued frame fails: DONE keeps the stop's status and names the frame beside it.
+        const string folder = scratch.directory("jxl-stop-failure"), arm = scratch.path + "/arm-jxl-stop",
+                     outside = scratch.path + "/outside-jxl-stop";
+        put(outside, "outside content");
+        Child child(scratch, "jxl-stop-failure", launch(identity), false, "", [&]() {
+            const auto audit_event = test_hardware_event;
+            const shared_ptr<int> commands = make_shared<int>(-1); // Mirror commands since the centre move; -1 before it.
+            test_hardware_event = [&, audit_event, commands](const string& event, double x, double y) {
+                audit_event(event, x, y);
+                if (event != "dac") return;
+                if (*commands < 0) {
+                    if (!exists(arm)) return;
+                    require(unlink(arm.c_str()) == 0, "cannot disarm injection");
+                    require(symlink(outside.c_str(), (folder + "/i001.jxl").c_str()) == 0, "cannot plant frame symlink");
+                    *commands = 0;
+                    return;
+                }
+                // Frame 2's command: frame 1 has been queued (no earlier frame can fail, so it was not refused) and
+                // fails now or while the stopped run drains.
+                if (++*commands == 3) kill(getpid(), SIGTERM);
+            };
+        });
+        child.reply("HELLO");
+        put(arm, "armed");
+        child.send(run(folder, 8));
+        const auto reply = child.reply("DONE");
+        const int frames = stoi(reply.values.at("frames"));
+        const string error = reply.values.at("error");
+        require(reply.values.at("status") == "1" &&
+                error.find("acquisition stopped; refusing to write \"" + folder + "/i001.jxl\"") == 0 &&
+                error.find("nothing was overwritten") != string::npos,
+                "a stopped run lost its frame failure: " + error + contents(child.log));
+        int written = 0;
+        for (const auto& name : files(folder))
+            if (name.size() == 8 && name.substr(4) == ".jxl" && name != "i001.jxl") { jxlFrame(folder + "/" + name); ++written; }
+        require(frames == written && frames >= 1 && frames <= 2 && contents(outside) == "outside content",
+                "stopped run with a failed frame miscounted its JPEG XL frames");
+        child.expectEof();
+        require(child.wait() == 1, "a frame failure changed the stop's exit status"); child.cleaned();
+    }
+    for (const string& frame_format : {"jxl", "pgm"}) {
+        // A one-shot run does not read the camera's format back: the Fake camera refuses Mono12 and stays in Mono8.
+        // Its first buffer fails the run by name; nothing is stored as the 16-bit frame it is not.
+        const string name = "format-refused-" + frame_format, folder = scratch.directory(name);
+        auto args = run(folder); args.erase(args.begin());
+        args.insert(args.end(), {"--PIXEL_FORMAT", "Mono12", "--FRAME_FORMAT", frame_format});
+        Child child(scratch, name, args);
+        const string diagnostic = stdoutText(child);
+        const string failure = "Image write error: \"" + folder + "/i000." + frame_format +
+                               "\": camera buffer is Mono8, the run asked for Mono12";
+        require(child.wait() == 255 && contents(child.log).find(failure) != string::npos,
+                "a run in another pixel format than requested did not fail by name: " + diagnostic + contents(child.log));
+        child.cleaned();
+        require(files(folder) == (set<string>{"fsm_frame_commands.csv", "frame_timing.csv", "frame_timing_summary.json"}),
+                "a refused camera buffer left a frame");
+    }
+    {
+        // A config line with the key and no value is refused like an empty argument, before anything is cleared;
+        // an argument still overrides it.
+        scratch.writeConfig(false, " ");
+        const string folder = scratch.directory("jxl-bare-config");
+        put(folder + "/i000.jxl", "earlier frame");
+        auto args = run(folder); args.erase(args.begin());
+        {
+            Child child(scratch, "jxl-bare-config", args);
+            const string diagnostic = stdoutText(child);
+            require(child.wait() == 1 && contents(child.log).find("FRAME_FORMAT must be jxl or pgm") != string::npos,
+                    "a FRAME_FORMAT line without a value was not refused: " + diagnostic + contents(child.log));
+            require(files(folder) == set<string>{"i000.jxl"} && contents(folder + "/i000.jxl") == "earlier frame" &&
+                    contents(child.audit).empty(), "a refused FRAME_FORMAT line cleared files or moved hardware");
+        }
+        args.insert(args.end(), {"--FRAME_FORMAT", "pgm"});
+        Child child(scratch, "jxl-bare-config-override", args);
+        const string diagnostic = stdoutText(child);
+        require(child.wait() == 0, "FRAME_FORMAT argument did not override a config line without a value: " + diagnostic + contents(child.log));
+        child.cleaned();
+        outputs(folder, 3);
+        scratch.writeConfig(false, "");
     }
     {
         // A stop keeps every queued frame: DONE comes after the last one is on disk.
@@ -1405,6 +1637,10 @@ int main()
         require(!error && std::isfinite(exposure_us) && exposure_us > 0, "cannot read Fake camera exposure");
         adapterFreshness(camera);
         timingOutputFailures(scratch, camera);
+        bufferChecks(scratch, camera);
+        arv_camera_set_pixel_format_from_string(camera, "Mono12", &error);
+        require(error != NULL, "Fake camera accepts Mono12: the refused-format runs need another format; extend the fixture");
+        g_clear_error(&error);
         require(!arv_device_get_feature(arv_camera_get_device(camera), "ExposureAuto") &&
                 !arv_device_get_feature(arv_camera_get_device(camera), "TimestampLatch"), "Fake capabilities changed; extend the fixture");
         g_object_unref(camera);

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -38,7 +39,7 @@ bool RunFolder::fail(const std::string& name, int code, std::string& error, Fail
 }
 
 bool RunFolder::create(const std::string& name, const void* bytes, std::size_t size,
-                       std::string& error, Failure* failure) const
+                       std::string& error, Failure* failure, const struct timespec* times) const
 {
     error.clear();
     if (failure) *failure = Failure::none;
@@ -54,9 +55,23 @@ bool RunFolder::create(const std::string& name, const void* bytes, std::size_t s
         data += count;
         size -= static_cast<std::size_t>(count);
     }
+    // The times go to the file just written, through its descriptor: by now the name could be another entry.
+    bool timed = true;
+    if (!code && times) {
+#ifdef TDM_RUN_FOLDER_TEST
+        if (before_times_) before_times_();
+#endif
+        if (futimens(file, times) != 0) { code = errno; timed = false; }
+    }
     // On Linux close releases the fd even on EINTR; retrying could close a reused descriptor.
     if (close(file) != 0 && !code) code = errno;
     if (!code) return true;
+    if (!timed) {
+        if (failure) *failure = Failure::io;
+        error = acquisition_protocol::diagnosticWord(path_ + "/" + name) + ": cannot set the frame time: " +
+                std::strerror(code);
+        return false;
+    }
     fail(name, code, error, failure);
     error += "; the incomplete file is left for the next run's cleanup";
     return false;
