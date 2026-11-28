@@ -105,7 +105,7 @@ test: test-argument-keys $(TARGET) $(TEST_TARGET) $(CONFIG_TEST_TARGET) $(FRAME_
 	./$(CAMERA_DISCOVERY_TEST_TARGET)
 	./$(ACQUISITION_PROTOCOL_TEST_TARGET)
 	./$(SESSION_TEST_TARGET) || test $$? -eq 77
-	test "$$(grep -c TDM_SESSION_PROTOCOL=1 $(TARGET))" -ge 1
+	test "$$(grep -c TDM_SESSION_PROTOCOL=2 $(TARGET))" -ge 1
 
 fermat-fixture: $(TEST_TARGET)
 	./$(TEST_TARGET) --write-fermat-fixture tests/fixtures/fermat_rings_rig_400.csv

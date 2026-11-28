@@ -8,8 +8,8 @@
 
 namespace acquisition_protocol {
 
-constexpr int session_protocol_version = 1;
-constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=1";
+constexpr int session_protocol_version = 2; // 2: FRAME_FORMAT (B408); a client that sends it needs 2
+constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=2";
 
 enum class KeyScope { LaunchOnly, Connection, Run };
 enum class ArgumentOrigin { Launch, Run };

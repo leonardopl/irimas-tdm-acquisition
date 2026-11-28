@@ -378,7 +378,7 @@ static void protocolRuns(Scratch& scratch, const string& identity, double expect
     put(first + "/sentinel", "keep until RUN");
     Child child(scratch, "protocol", launch(identity));
     const auto hello = child.reply("HELLO");
-    require(hello.values.at("protocol") == "1" && hello.values.at("camera") == identity &&
+    require(hello.values.at("protocol") == "2" && hello.values.at("camera") == identity &&
             hello.values.at("roi") == "32,0,0" && hello.values.at("format") == "Mono8", "incorrect HELLO");
     const double exposure_us = stod(hello.values.at("exposure_us"));
     require(std::isfinite(exposure_us) && exposure_us > 0 && exposure_us == expected_exposure_us,
