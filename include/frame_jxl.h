@@ -24,8 +24,21 @@
 
 namespace frame_jxl {
 
-// Effort 2: files 1.57x smaller than PGM at ~0.08 s a frame on one thread (measured for qwlsi-gui B408).
+// The default effort of the acquisition's frames (FRAME_JXL_EFFORT absent); 1 is the other one allowed. Measured for
+// qwlsi-gui B408, one thread: effort 1 0.081 s a frame, files 1.43x smaller than PGM; effort 2 0.078 s, 1.57x.
+// 8 threads: 91 frames/s at effort 1, 71 at effort 2.
 const int acquisition_effort = 2;
+
+// The efforts the acquisition accepts (FRAME_JXL_EFFORT).
+inline bool acquisition_effort_allowed(int effort) { return effort == 1 || effort == 2; }
+
+// The acquisition's frame writer threads: a third of the hardware threads, 2 to 64; 8 when the count is unknown (0).
+// 8 on this 24-thread PC, as before.
+inline std::size_t acquisition_workers(unsigned hardware_threads)
+{
+    if (hardware_threads == 0) return 8;
+    return std::min<std::size_t>(std::max<std::size_t>(hardware_threads / 3, 2), 64);
+}
 
 // The header cv::imencode(".pgm") writes; depth is 8 or 16.
 inline std::string pgm_header(unsigned width, unsigned height, unsigned depth)

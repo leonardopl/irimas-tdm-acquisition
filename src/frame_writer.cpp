@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -12,7 +13,8 @@
 
 FrameWriter::FrameWriter(std::size_t workers, std::size_t max_bytes, Encode encode, Write write, int worker_nice)
     : max_bytes_(max_bytes), encode_(std::move(encode)), write_(std::move(write)), worker_nice_(worker_nice),
-      held_bytes_(0), unfinished_(0), written_(0), stopping_(false), priority_warned_(false)
+      held_bytes_(0), unfinished_(0), written_(0), encoded_(0), encode_ms_total_(0), written_bytes_(0),
+      stopping_(false), priority_warned_(false)
 {
     // The workers start with SIGINT and SIGTERM blocked (a thread inherits its creator's mask): the program's stop
     // signals keep reaching the threads that got them before the pool existed.
@@ -112,6 +114,23 @@ std::string FrameWriter::first_error() const
     return all.empty() ? std::string() : all.front().second;
 }
 
+double FrameWriter::encode_ms_mean() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return encoded_ ? encode_ms_total_ / encoded_ : 0;
+}
+
+std::uint64_t FrameWriter::written_bytes() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return written_bytes_;
+}
+
+std::size_t FrameWriter::workers() const
+{
+    return threads_.size(); // Set by the constructor only.
+}
+
 void FrameWriter::work()
 {
     // Linux gives each thread its own nice value: PRIO_PROCESS with a thread id sets this thread's only.
@@ -134,9 +153,14 @@ void FrameWriter::work()
             queue_.pop_front();
         }
         std::string error;
-        bool done = false;
+        bool encoded_ok = false, done = false;
+        double encode_ms = 0;
         try {
-            done = encode_(job, encoded, error) && write_(job, encoded, error);
+            // Only the encode call is timed, under no lock.
+            const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            encoded_ok = encode_(job, encoded, error);
+            encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            done = encoded_ok && write_(job, encoded, error);
             if (!done && error.empty()) error = job.name + ": frame not written";
         } catch (const std::exception& exception) {
             error = job.name + ": " + exception.what();
@@ -147,8 +171,15 @@ void FrameWriter::work()
             std::lock_guard<std::mutex> lock(mutex_);
             held_bytes_ -= job.pixels.size();
             --unfinished_;
-            if (done) ++written_;
-            else failures_.push_back(std::make_pair(job.index, error));
+            if (encoded_ok) {
+                ++encoded_;
+                encode_ms_total_ += encode_ms;
+            }
+            if (done) {
+                ++written_;
+                written_bytes_ += encoded.size();
+            } else
+                failures_.push_back(std::make_pair(job.index, error));
         }
         finished_.notify_all();
     }

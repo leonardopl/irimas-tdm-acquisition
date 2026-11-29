@@ -110,6 +110,24 @@ static void ParkFsm(Ljack_DAC* dac)
 // FRAME_FORMAT: how the hologram frames iNNN are stored. Intensite_ref.pgm is always PGM.
 enum class FrameFormat { jxl, pgm };
 
+// What the JPEG XL frame writer did in a run, set once it has drained (AcquisitionFrameIO::finish): the DONE fields
+// and the stdout line "Frame writer: ...". PGM runs and runs that ended before the writer existed have none.
+struct FrameWriterFigures {
+    bool present = false;
+    int effort = 0;
+    size_t workers = 0, frames = 0; // frames: written.
+    double encode_ms = 0;           // Mean encode time of one frame on its thread.
+    double drain_ms = 0;            // From the last frame leaving the camera buffer to the last frame on disk.
+    std::uint64_t bytes = 0;        // The frame files' total size.
+};
+
+static string OneDecimal(double value)
+{
+    ostringstream text;
+    text << fixed << setprecision(1) << value;
+    return text.str();
+}
+
 // What a run that did not finish reports when nothing names a cause. A stop replaces the last two; the error of a
 // frame or an output that failed is kept beside it (runOnce).
 static const char* const acquisition_stopped = "acquisition stopped";
@@ -128,7 +146,8 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                    const RunFolder& folder,
                    const vector<ScanFrameCommand>& commands,
                    FrameLoopOptions options, int bytes_per_pixel, int cv_type, const string& pixel_format_str,
-                   FrameFormat frame_format, size_t& frames, string& error, bool& output_failed);
+                   FrameFormat frame_format, int jxl_effort, size_t& frames, string& error, bool& output_failed,
+                   FrameWriterFigures& writer_figures);
 bool AcquireIntensityRef(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                          const RunFolder& folder, int dimROI,
                          int offsetROI_X, int offsetROI_Y,
@@ -148,6 +167,7 @@ struct RunConfig {
     int fsm_settle_ms = 0;
     FrameLoopOptions frame_loop_options;
     FrameFormat frame_format = FrameFormat::jxl;
+    int frame_jxl_effort = frame_jxl::acquisition_effort; // FRAME_JXL_EFFORT: 1 or 2.
     float NAcondLim = 1, tiptilt_factor_x = 0, tiptilt_factor_y = 0;
     float2D VfOffset = {0, 0};
     unsigned int b_AmpliRef = 0;
@@ -262,6 +282,19 @@ struct RunConfig {
         else
         {
             error = "FRAME_FORMAT must be jxl or pgm";
+            return false;
+        }
+        // Absent: effort 2. Otherwise exactly 1 or 2, the empty value refused as for FRAME_FORMAT; checked with pgm
+        // too, where it is unused.
+        const string effort_value = get_string("FRAME_JXL_EFFORT", manip_config_path, args);
+        const bool effort_given = args.count("FRAME_JXL_EFFORT") || config_has_key("FRAME_JXL_EFFORT", manip_config_path);
+        if (effort_value.empty() && !effort_given)
+            frame_jxl_effort = frame_jxl::acquisition_effort;
+        else if (effort_value.size() == 1 && frame_jxl::acquisition_effort_allowed(effort_value[0] - '0'))
+            frame_jxl_effort = effort_value[0] - '0';
+        else
+        {
+            error = "FRAME_JXL_EFFORT must be 1 or 2";
             return false;
         }
         NAcondLim = get_val("NA_COND_LIM", manip_config_path, args);
@@ -453,6 +486,12 @@ struct RunResult {
     int status;
     size_t frames;
     string error;
+    // The JPEG XL writer's figures for DONE (FrameWriterFigures), set once the writer existed.
+    bool writer_figures = false;
+    int effort = 0;
+    size_t workers = 0;
+    double encode_ms = 0, drain_ms = 0;
+    uint64_t bytes = 0;
     RunResult(int code = 0, size_t count = 0, const string& message = "")
         : status(code), frames(count), error(message) {}
 };
@@ -516,10 +555,12 @@ static RunResult runOnce(const map<string, string>& args, Connection& connection
     RunResult result;
     // Set with `error` by the frame adapter or the reference capture when a frame or an output file failed.
     bool output_failed = false;
+    // Kept when the hologram run or the reference capture then fails.
+    FrameWriterFigures figures;
     try {
         if (!AcquireImages(connection.camera, connection.dac.get(), folder, c.frame_commands,
                            c.frame_loop_options, c.bytes_per_pixel, c.cv_type, c.pixel_format_str, c.frame_format,
-                           result.frames, error, output_failed))
+                           c.frame_jxl_effort, result.frames, error, output_failed, figures))
             throw runtime_error(error.empty() ? hologram_incomplete : error);
         if (c.b_AmpliRef == 1 && !c.fsm_schedule)
             if (!AcquireIntensityRef(connection.camera, connection.dac.get(), folder, c.dimROI,
@@ -529,6 +570,14 @@ static RunResult runOnce(const map<string, string>& args, Connection& connection
     } catch (const exception& e) {
         result.status = -1;
         result.error = e.what();
+    }
+    if (figures.present) {
+        result.writer_figures = true;
+        result.effort = figures.effort;
+        result.workers = figures.workers;
+        result.encode_ms = figures.encode_ms;
+        result.drain_ms = figures.drain_ms;
+        result.bytes = figures.bytes;
     }
     if (StopRequested()) {
         result.status = 1; // The original SIGINT handler exited with 1.
@@ -740,8 +789,16 @@ static int RunSession(const map<string, string>& launch_args, SessionReplies& re
             }
             const RunResult result = runOnce(args, connection, true);
             const bool stopped_during_run = StopRequested();
-            replies.send("DONE", {{"status", to_string(acquisition_protocol::doneStatus(result.status))},
-                         {"frames", to_string(result.frames)}, {"error", result.error}});
+            map<string, string> done = {{"status", to_string(acquisition_protocol::doneStatus(result.status))},
+                                        {"frames", to_string(result.frames)}, {"error", result.error}};
+            if (result.writer_figures) {
+                done["effort"] = to_string(result.effort);
+                done["workers"] = to_string(result.workers);
+                done["encode_ms"] = OneDecimal(result.encode_ms);
+                done["drain_ms"] = OneDecimal(result.drain_ms);
+                done["bytes"] = to_string(result.bytes);
+            }
+            replies.send("DONE", done);
             if (stopped_during_run) return 1; // Later EOF belongs to the idle path.
             continue;
         }
@@ -1205,6 +1262,11 @@ struct AcquisitionFrameIO {
     const string pixel_format; // The run's PIXEL_FORMAT: every frame's buffer is checked against it.
     // JPEG XL only: frames are copied out of the camera buffer and encoded and written on these threads.
     unique_ptr<FrameWriter> writer;
+    const int jxl_effort;
+    // The last frame handed to the writer (before any wait on a full queue): drain_ms counts from it.
+    std::chrono::steady_clock::time_point last_submit;
+    bool submitted = false;
+    FrameWriterFigures writer_figures; // Set by finish().
     // output_error is the writer's (a refused submit recorded it), or a queued frame had already failed when this
     // adapter recorded its own: finish() replaces it by the writer's final first error.
     bool writer_error = false;
@@ -1218,16 +1280,18 @@ struct AcquisitionFrameIO {
 
     AcquisitionFrameIO(ArvCamera* camera_, ArvStream* stream_, Ljack_DAC* dac_, const RunFolder& folder_,
                        const vector<ScanFrameCommand>& commands_, FrameLoopOptions options_, int bytes, int type,
-                       const string& pixel_format_, FrameFormat frame_format)
+                       const string& pixel_format_, FrameFormat frame_format, int jxl_effort_)
         : camera(camera_), stream(stream_), dac(dac_), folder(folder_), commands(commands_),
-          options(options_), bytes_per_pixel(bytes), cv_type(type), pixel_format(pixel_format_)
+          options(options_), bytes_per_pixel(bytes), cv_type(type), pixel_format(pixel_format_),
+          jxl_effort(jxl_effort_)
     {
         if (frame_format == FrameFormat::jxl) {
             const RunFolder* target = &folder; // RunFolder::create is openat on the held descriptor: thread-safe.
-            writer.reset(new FrameWriter(frame_writer_workers, frame_writer_max_bytes,
-                [target](const FrameJob& job, vector<unsigned char>& bytes, string& error) {
-                    if (frame_jxl::encode(job.pixels.data(), job.width, job.height, job.depth,
-                                          frame_jxl::acquisition_effort, bytes, error))
+            const int effort = jxl_effort;
+            writer.reset(new FrameWriter(frame_jxl::acquisition_workers(std::thread::hardware_concurrency()),
+                                         frame_writer_max_bytes,
+                [target, effort](const FrameJob& job, vector<unsigned char>& bytes, string& error) {
+                    if (frame_jxl::encode(job.pixels.data(), job.width, job.height, job.depth, effort, bytes, error))
                         return true;
                     error = acquisition_protocol::diagnosticWord(target->path() + "/" + job.name) + ": " + error;
                     return false;
@@ -1359,6 +1423,8 @@ struct AcquisitionFrameIO {
                 const unsigned char* pixels = static_cast<const unsigned char*>(data);
                 job.pixels.assign(pixels, pixels + bytes);
                 clock_gettime(CLOCK_REALTIME, &job.time); // The frame's file time: before any wait on a full queue.
+                last_submit = std::chrono::steady_clock::now();
+                submitted = true;
                 if (writer->submit(std::move(job)))
                     return true;
                 if (output_error.empty()) {
@@ -1418,7 +1484,16 @@ struct AcquisitionFrameIO {
             // Every stop and failure path ends here: wait until each queued frame is on disk or has failed, so the
             // timing files and the run's result count only the frames written.
             writer->drain();
+            const std::chrono::steady_clock::time_point drained = std::chrono::steady_clock::now();
             frames = writer->written();
+            writer_figures.present = true;
+            writer_figures.effort = jxl_effort;
+            writer_figures.workers = writer->workers();
+            writer_figures.frames = frames;
+            writer_figures.encode_ms = writer->encode_ms_mean();
+            writer_figures.drain_ms =
+                submitted ? std::chrono::duration<double, std::milli>(drained - last_submit).count() : 0;
+            writer_figures.bytes = writer->written_bytes();
             for (const auto& failure : writer->failures()) {
                 for (FrameTiming& row : rows)
                     if (row.image_index == failure.first) row.written_ms = -1;
@@ -1439,6 +1514,10 @@ struct AcquisitionFrameIO {
             summary.suspect = true;
         }
         cout << endl << frame_timing_summary_line(summary) << endl;
+        if (writer_figures.present)
+            cout << "Frame writer: effort=" << writer_figures.effort << " workers=" << writer_figures.workers
+                 << " frames=" << writer_figures.frames << " encode_ms=" << OneDecimal(writer_figures.encode_ms)
+                 << " drain_ms=" << OneDecimal(writer_figures.drain_ms) << " bytes=" << writer_figures.bytes << endl;
         if (summary.suspect)
             cerr << "Warning: suspect frame timing; see frame_timing_summary.json" << endl;
         if (summary.timestamp_meaning_suspect)
@@ -1470,7 +1549,8 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
                    const RunFolder& folder,
                    const vector<ScanFrameCommand>& commands,
                    FrameLoopOptions options, int bytes_per_pixel, int cv_type, const string& pixel_format_str,
-                   FrameFormat frame_format, size_t& frames, string& error, bool& output_failed)
+                   FrameFormat frame_format, int jxl_effort, size_t& frames, string& error, bool& output_failed,
+                   FrameWriterFigures& writer_figures)
 {
     cout << "Starting acquisition..." << endl;
     double exposure_us;
@@ -1492,13 +1572,14 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
         [camera](ArvStream* s) { StopAcquisition(camera, s); });
     cout << endl << "##-- Hologram Acquisition --##" << endl;
     AcquisitionFrameIO io(camera, stream, DAC_tiptilt, folder, commands, options, bytes_per_pixel, cv_type,
-                          pixel_format_str, frame_format);
+                          pixel_format_str, frame_format, jxl_effort);
     io.first_latch = io.latch();
     vector<FrameTiming> timing;
     const bool complete = run_frame_loop(commands.size(), options, io, timing);
     frames = io.frames;
     error = io.output_error;
     output_failed = io.output_failed;
+    writer_figures = io.writer_figures;
     return complete && error.empty();
 }
 

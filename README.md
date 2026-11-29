@@ -102,6 +102,7 @@ Acquisition parameters in `acquisition.conf` (or legacy `config_manip.txt`):
 | FSM_OVERLAP | 0 (default): sequential acquisition; 1: overlap the next mirror move and previous image write with the current frame transfer. Other values are errors. |
 | FSM_OVERLAP_MARGIN_US | Exposure guard added before the next mirror move, in microseconds (default 500; integer range 0-100000). |
 | FRAME_FORMAT | `jxl` (default, also when absent): the frames are written as lossless JPEG XL, `iNNN.jxl` (see "Frame files"). `pgm`: uncompressed `iNNN.pgm`, written inside the frame loop as before. Other values are errors, refused before the folder is cleared; so is the key given without a value (`--FRAME_FORMAT ""`, a config line with the key alone): only an absent key means the default. |
+| FRAME_JXL_EFFORT | JPEG XL effort of the `jxl` frames, both lossless: `2` (default, also when absent) smaller files, `1` faster encoding and larger files. Any other value, the key given without a value included, is the error `FRAME_JXL_EFFORT must be 1 or 2`, refused before the folder is cleared; it is checked with `FRAME_FORMAT pgm` too, where it is unused. |
 | SCAN_SEED | Optional unsigned seed used to reproduce RANDOM_POLAR schedules |
 | FSM_SCHEDULE | Command line only (`--FSM_SCHEDULE path`, the GUI's one-shot probe field): an FSM schedule (below) that replaces the scan pattern and NB_HOLO for that run. A key in acquisition.conf is ignored. |
 
@@ -160,11 +161,13 @@ itself runs on one thread and the pixel data are unchanged; with JPEG XL frames
 ### Frame files
 
 By default (`FRAME_FORMAT` absent or `jxl`) each hologram is written as `iNNN.jxl`:
-lossless JPEG XL at effort 2, 8 bits for Mono8 and 16 bits for Mono12/Mono16 (the
-16-bit container the PGM frames use). The frame loop only copies the pixels out of
-the camera buffer into a queue and returns the buffer to the camera; 8 writer
-threads at nice 10 (the loop's thread keeps the CPU) encode the frames, one codec
-thread per frame, and write them through the run folder's handle. The queue holds
+lossless JPEG XL at effort 2 by default or 1 (`FRAME_JXL_EFFORT`), 8 bits for Mono8
+and 16 bits for Mono12/Mono16 (the 16-bit container the PGM frames use). The frame
+loop only copies the pixels out of the camera buffer into a queue and returns the
+buffer to the camera; writer threads (a third of the machine's hardware threads, 2
+to 64: 8 on 24 hardware threads; 8 when the count is unknown) at nice 10 (the loop's
+thread keeps the CPU) encode the frames, one codec thread per frame, and write them
+through the run folder's handle. The queue holds
 at most 2 GiB of frame bytes (512 Mono8 frames at 2048 x 2048; a single larger frame
 is still accepted): when it is full the loop waits until a frame is on disk, so the
 scan slows down and `frame_timing.csv` shows it, and no frame is dropped. The run
@@ -175,6 +178,14 @@ scan stops at the next frame, the frames already queued are still written, and
 `frames` counts the files written. When several frames failed, the run's error is
 that of the lowest frame index. A process that is killed loses the frames still
 in the queue (one frame at most with `pgm`).
+
+Once the queue has drained, a JPEG XL run prints what the writer did on stdout
+(on stderr in session mode, with the other diagnostics):
+`Frame writer: effort=E workers=W frames=N encode_ms=X drain_ms=D bytes=B`, with
+the effort, the writer threads, the frames written, the mean encode time of one
+frame on its thread, the time from the last frame leaving the camera buffer to the
+last frame on disk (both in milliseconds) and the frame files' total size in bytes.
+A session's `DONE` reply carries the same figures (Session mode).
 
 In both formats each camera buffer is checked before its frame is stored: its pixel
 format must be the run's `PIXEL_FORMAT` (a camera that refused the format only
@@ -436,15 +447,16 @@ Configuration files and `--KEY VALUE` overrides resolve as for the CLI. For exam
 `--CHEMIN_CONFIG dir` remains optional. `--CAMERA_ID` accepts a serial number or
 Aravis device id; without it, exactly one discovered camera is required. Session
 mode never reads stdin for a camera choice. The program configures ROI, format
-and software triggering once, then sends `HELLO protocol=2 camera=... serial=...
+and software triggering once, then sends `HELLO protocol=3 camera=... serial=...
 model=... vendor=... roi=1024,0,0 format=Mono8 exposure_us=...`, or `ERROR message=...` and exits
 nonzero on startup failure. `exposure_us` reads the configured camera's current
 exposure in microseconds with 17 significant digits, as in the EXPOSURE reply;
 if this read fails, HELLO is still sent with `exposure_us=nan`.
 Startup does not clear an acquisition folder or move
 the mirror. Human-readable diagnostics go to stderr; stdout contains only protocol replies.
-The binary embeds `TDM_SESSION_PROTOCOL=2` for detection without launching hardware
-(2 since the `FRAME_FORMAT` key; 1 before: a client that passes `FRAME_FORMAT` refuses a binary that embeds only 1).
+The binary embeds `TDM_SESSION_PROTOCOL=3` for detection without launching hardware
+(3 since `FRAME_JXL_EFFORT` and the `DONE` writer fields; 2 since `FRAME_FORMAT`; 1 before: a client that passes
+`FRAME_JXL_EFFORT` refuses a binary that embeds only 2, and one that passes `FRAME_FORMAT` a binary that embeds only 1).
 
 The shared header `include/acquisition_protocol.h` (namespace `acquisition_protocol`)
 defines the acquisition program line protocol.
@@ -458,8 +470,16 @@ line endings are accepted; incomplete lines wait for their newline.
 | Command | Reply and effect |
 |---|---|
 | `EXPOSURE 1234.6` | Turns exposure auto off when supported, writes microseconds, then reads back: `EXPOSURE us=1234 auto=0 error=""`. A failure still replies with read-back values and an error. An absent ExposureAuto node counts as off. |
-| `RUN --CHEMIN_ACQUIS "/data/run 1" --NXMAX 128 --NB_HOLO 400` | Accepts the CLI's `--KEY value` pairs, resolving configuration anew. Replies `DONE status=0 frames=400 error=""`; frames counts saved holograms, excluding the optional intensity reference. |
+| `RUN --CHEMIN_ACQUIS "/data/run 1" --NXMAX 128 --NB_HOLO 400` | Accepts the CLI's `--KEY value` pairs, resolving configuration anew. Replies `DONE status=0 frames=400 error=""`; frames counts saved holograms, excluding the optional intensity reference. A JPEG XL run adds the frame writer's figures (below). |
 | `QUIT` | Restores camera free run, releases the camera, parks the mirror at 0 V and closes the LabJack, then replies `BYE` and exits 0. |
+
+A JPEG XL run's `DONE` (protocol 3) adds the frame writer's figures, also after a stop
+or a failed frame once the writer existed: `effort` (1 or 2), `workers` (the writer
+threads), `encode_ms` (the mean encode time of one frame on its thread, one decimal),
+`drain_ms` (from the last frame leaving the camera buffer to the last frame on disk,
+one decimal) and `bytes` (the frame files' total size, an integer). PGM runs, and
+runs that ended before the writer existed (a refused RUN, a camera that did not
+start), have none of these fields.
 
 Each RUN must resolve the session's actual DIM_ROI, OFFSET_ROI_X, OFFSET_ROI_Y and
 PIXEL_FORMAT. A mismatch replies `DONE status=1 frames=0 error=...` before clearing

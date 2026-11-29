@@ -6,6 +6,7 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -25,9 +26,7 @@ struct FrameJob {
     struct timespec time;
 };
 
-// 8 threads at effort 2 encode ~71 frames/s against the 41-77 of a run (measured for qwlsi-gui B408); 2 GiB is
-// 512 Mono8 frames at 2048 x 2048.
-const std::size_t frame_writer_workers = 8;
+// 2 GiB is 512 Mono8 frames at 2048 x 2048. The acquisition's thread count: frame_jxl::acquisition_workers.
 const std::size_t frame_writer_max_bytes = 2ull << 30;
 // The frame loop's thread (nice 0) wins the CPU over the encoders.
 const int frame_writer_nice = 10;
@@ -58,6 +57,12 @@ public:
     std::vector<std::pair<std::size_t, std::string> > failures() const;
     // The error of the failed job with the lowest index; empty without a failure.
     std::string first_error() const;
+    // Mean wall time in milliseconds of one encode call, over the jobs whose encode returned true; 0 without one.
+    double encode_ms_mean() const;
+    // Total size of the encoded bytes of the jobs written (encoded and written).
+    std::uint64_t written_bytes() const;
+    // The threads started (1 for a request of 0).
+    std::size_t workers() const;
 
 private:
     void work();
@@ -72,6 +77,9 @@ private:
     std::condition_variable finished_; // A job finished: room for submit(), progress for drain().
     std::deque<FrameJob> queue_;
     std::size_t held_bytes_, unfinished_, written_;
+    std::size_t encoded_;    // Jobs whose encode returned true,
+    double encode_ms_total_; // and the sum of their encode times.
+    std::uint64_t written_bytes_;
     std::vector<std::pair<std::size_t, std::string> > failures_;
     bool stopping_, priority_warned_;
     std::vector<std::thread> threads_;

@@ -71,7 +71,7 @@ std::size_t box_offset(const Bytes& file, const std::vector<std::string>& types,
 }
 
 // Encode a host-order frame, check the layout, decode it and compare with what the PGM path writes.
-void check_round_trip(const cv::Mat& frame)
+void check_round_trip(const cv::Mat& frame, int effort)
 {
     const unsigned width = frame.cols, height = frame.rows, depth = frame.depth() == CV_8U ? 8 : 16;
     assert(frame.isContinuous() && frame.channels() == 1 && (frame.depth() == CV_8U || frame.depth() == CV_16U));
@@ -83,7 +83,7 @@ void check_round_trip(const cv::Mat& frame)
 
     Bytes file;
     std::string error = "stale";
-    assert(frame_jxl::encode(frame.data, width, height, depth, frame_jxl::acquisition_effort, file, error));
+    assert(frame_jxl::encode(frame.data, width, height, depth, effort, file, error));
     assert(error.empty() && !file.empty());
     // pgmh, uncompressed, before the first codestream box and after the signature.
     std::size_t header_box_size = 0;
@@ -119,11 +119,25 @@ void check_round_trip(const cv::Mat& frame)
                               decoded_header, pixels, error) && !error.empty());
 }
 
+// Both efforts the acquisition accepts (FRAME_JXL_EFFORT) are lossless.
+void check_round_trip(const cv::Mat& frame)
+{
+    check_round_trip(frame, 1);
+    check_round_trip(frame, 2);
+}
+
 void check_frame_jxl()
 {
     assert(frame_jxl::pgm_header(2048, 2048, 8) == "P5\n2048 2048\n255\n");
     assert(frame_jxl::pgm_header(37, 23, 16) == "P5\n37 23\n65535\n");
     assert(frame_jxl::acquisition_effort == 2);
+    assert(frame_jxl::acquisition_effort_allowed(1) && frame_jxl::acquisition_effort_allowed(2));
+    assert(!frame_jxl::acquisition_effort_allowed(0) && !frame_jxl::acquisition_effort_allowed(3) &&
+           !frame_jxl::acquisition_effort_allowed(7));
+    // A third of the hardware threads, 2 to 64; 8 when unknown.
+    assert(frame_jxl::acquisition_workers(24) == 8 && frame_jxl::acquisition_workers(0) == 8);
+    assert(frame_jxl::acquisition_workers(1) == 2 && frame_jxl::acquisition_workers(3) == 2);
+    assert(frame_jxl::acquisition_workers(100) == 33 && frame_jxl::acquisition_workers(300) == 64);
     unsigned state = 12345;
     auto random = [&]() { state = state * 1664525u + 1013904223u; return state >> 8; };
     {
@@ -427,6 +441,41 @@ void check_oversized()
     for (std::size_t k = 0; k < 3; ++k) assert(sink.holds(k, 1000));
 }
 
+// The figures the acquisition reports: the mean time of the encode calls that returned true, the bytes of the jobs
+// written, the threads started.
+void check_figures()
+{
+    {
+        Sink unused;
+        FrameWriter idle(5, frame_writer_max_bytes, unused.encode(), unused.write(), 19);
+        assert(idle.workers() == 5);
+        FrameWriter none(0, frame_writer_max_bytes, unused.encode(), unused.write(), 19);
+        none.drain();
+        assert(none.workers() == 1 && none.encode_ms_mean() == 0 && none.written_bytes() == 0);
+    }
+    Sink sink;
+    sink.gated = true;
+    sink.gated_index = 4; // One worker: every job is queued behind frame 4's write before anything fails.
+    sink.fail_write_at = 4; // Encoded, not written: its encode counts, its bytes do not.
+    sink.fail_encode_at = 6;
+    sink.throw_at = 8;
+    // Frame 4's encode raises the mean of the counted encodes to 7.5 ms at least; the two failed encodes would
+    // raise it above 50 ms.
+    sink.encode_delay_ms = [](std::size_t index) { return index == 4 ? 25 : index == 6 || index == 8 ? 300 : 5; };
+    FrameWriter writer(1, frame_writer_max_bytes, sink.encode(), sink.write(), 19);
+    for (std::size_t k = 0; k < 10; ++k) assert(writer.submit(job(k, 64 + k))); // Encoded: 65 + k bytes.
+    sink.allow(1);
+    writer.drain();
+    assert((writer.failed_indices() == std::vector<std::size_t>{4, 6, 8}) && writer.written() == 7);
+    assert(writer.workers() == 1);
+    const double mean = writer.encode_ms_mean();
+    assert(mean >= 7.5 && mean < 50);
+    std::uint64_t files = 0;
+    for (const std::pair<const std::string, Bytes>& file : sink.files) files += file.second.size();
+    assert(sink.files.size() == 7 && files == 7 * 65 + (0 + 1 + 2 + 3 + 5 + 7 + 9));
+    assert(writer.written_bytes() == files);
+}
+
 // A refused nice value warns once and the frames are still written.
 void check_priority_refused()
 {
@@ -528,7 +577,7 @@ void check_pool_allocation_failure()
 
 int main()
 {
-    assert(frame_writer_workers == 8 && frame_writer_max_bytes == (2ull << 30) && frame_writer_nice == 10);
+    assert(frame_writer_max_bytes == (2ull << 30) && frame_writer_nice == 10);
     check_frame_jxl();
     check_all_written();
     check_write_gets_job();
@@ -536,6 +585,7 @@ int main()
     check_failure();
     check_partial_drain();
     check_oversized();
+    check_figures();
     check_priority_refused();
     check_submit_allocation_failure();
     check_pool_allocation_failure();

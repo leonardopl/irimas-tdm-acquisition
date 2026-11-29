@@ -77,8 +77,8 @@ static void arguments()
 int main()
 {
     arguments();
-    assert(session_protocol_version == 2);
-    assert(std::string(session_protocol_marker) == "TDM_SESSION_PROTOCOL=2");
+    assert(session_protocol_version == 3);
+    assert(std::string(session_protocol_marker) == "TDM_SESSION_PROTOCOL=3");
     const std::vector<std::string> words = {"plain", "two words", "quote\"here", "back\\slash", "", "µλ波長", "a\tb", "="};
     std::string error;
     std::vector<std::string> parsed;

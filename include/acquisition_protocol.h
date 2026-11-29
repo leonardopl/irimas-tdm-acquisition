@@ -8,8 +8,8 @@
 
 namespace acquisition_protocol {
 
-constexpr int session_protocol_version = 2; // 2: FRAME_FORMAT (B408); a client that sends it needs 2
-constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=2";
+constexpr int session_protocol_version = 3; // 3: FRAME_JXL_EFFORT and the DONE writer fields (B419); 2: FRAME_FORMAT (B408)
+constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=3";
 
 enum class KeyScope { LaunchOnly, Connection, Run };
 enum class ArgumentOrigin { Launch, Run };
@@ -53,6 +53,7 @@ inline const std::vector<ArgumentKey>& argumentKeys()
         {"FSM_OVERLAP", KeyScope::Run, "0 sequential (default), 1 overlaps transfer with the next mirror move"},
         {"FSM_OVERLAP_MARGIN_US", KeyScope::Run, "exposure guard in microseconds (default 500)"},
         {"FRAME_FORMAT", KeyScope::Run, "jxl lossless JPEG XL frames (default), pgm uncompressed PGM frames"},
+        {"FRAME_JXL_EFFORT", KeyScope::Run, "JPEG XL effort of jxl frames: 1 faster and larger, 2 (default) smaller"},
         {"FSM_SCHEDULE", KeyScope::Run, "command line only: schedule CSV replacing the scan pattern and NB_HOLO"},
         {"AMPLI_REF", KeyScope::Run, "1 also records Intensite_ref.pgm (except with FSM_SCHEDULE)"}
     };
