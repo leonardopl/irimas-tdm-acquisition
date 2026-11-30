@@ -179,8 +179,9 @@ scan stops at the next frame, the frames already queued are still written, and
 that of the lowest frame index. A process that is killed loses the frames still
 in the queue (one frame at most with `pgm`).
 
-Once the queue has drained, a JPEG XL run prints what the writer did on stdout
-(on stderr in session mode, with the other diagnostics):
+Once the queue has drained, a JPEG XL run prints what the writer did with the
+program's other output: on stdout from the command line, on stderr in session mode
+(a session's stdout carries protocol replies only):
 `Frame writer: effort=E workers=W frames=N encode_ms=X drain_ms=D bytes=B`, with
 the effort, the writer threads, the frames written, the mean encode time of one
 frame on its thread, the time from the last frame leaving the camera buffer to the

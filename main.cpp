@@ -1263,7 +1263,8 @@ struct AcquisitionFrameIO {
     // JPEG XL only: frames are copied out of the camera buffer and encoded and written on these threads.
     unique_ptr<FrameWriter> writer;
     const int jxl_effort;
-    // The last frame handed to the writer (before any wait on a full queue): drain_ms counts from it.
+    // When the last frame the writer accepted was handed to it (before any wait on a full queue): drain_ms counts
+    // from it.
     std::chrono::steady_clock::time_point last_submit;
     bool submitted = false;
     FrameWriterFigures writer_figures; // Set by finish().
@@ -1423,10 +1424,14 @@ struct AcquisitionFrameIO {
                 const unsigned char* pixels = static_cast<const unsigned char*>(data);
                 job.pixels.assign(pixels, pixels + bytes);
                 clock_gettime(CLOCK_REALTIME, &job.time); // The frame's file time: before any wait on a full queue.
-                last_submit = std::chrono::steady_clock::now();
-                submitted = true;
-                if (writer->submit(std::move(job)))
+                // Taken before a wait on a full queue, kept only once the writer took the frame: a refused frame
+                // leaves drain_ms counting from the last frame queued.
+                const auto submit_time = std::chrono::steady_clock::now();
+                if (writer->submit(std::move(job))) {
+                    last_submit = submit_time;
+                    submitted = true;
                     return true;
+                }
                 if (output_error.empty()) {
                     output_error = writer->first_error(); // Provisional: a lower frame can still fail (finish()).
                     writer_error = output_failed = true;

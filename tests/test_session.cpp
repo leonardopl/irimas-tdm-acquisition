@@ -390,7 +390,7 @@ static unsigned long long jxlBytes(const string& folder)
 {
     unsigned long long total = 0;
     for (const string& name : files(folder)) {
-        if (name.size() != 8 || name[0] != 'i' || name.substr(4) != ".jxl") continue;
+        if (!is_acquisition_output(name) || name.size() < 4 || name.compare(name.size() - 4, 4, ".jxl") != 0) continue;
         struct stat info;
         require(lstat((folder + "/" + name).c_str(), &info) == 0 && S_ISREG(info.st_mode), "cannot stat " + name);
         total += static_cast<unsigned long long>(info.st_size);
