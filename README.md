@@ -31,7 +31,7 @@ Cameras are looked for on USB3 Vision first; GigE Vision cameras are found when 
 - LabJack driver libraries
 - OpenCV >= 4.x
 - libtiff
-- libjxl (JPEG XL; `sudo apt install libjxl-dev`, found through `pkg-config libjxl`; tested with 0.7.0)
+- libjxl (JPEG XL; `sudo apt install libjxl-dev`, found through `pkg-config libjxl`; tested with 0.7.0 and 0.11.1)
 
 ### Installing Aravis
 
@@ -42,6 +42,28 @@ sudo apt install libaravis-dev
 ```
 
 On other distributions, or to build from source, see the [Aravis documentation](https://aravisproject.github.io/aravis/aravis-stable/building.html).
+
+### Device access
+
+Without these a normal user cannot open the devices. No vendor camera SDK is needed.
+
+- **Basler camera (USB3 Vision)**, as `/etc/udev/rules.d/69-basler-cameras.rules`:
+
+  ```
+  SUBSYSTEM=="usb", ATTRS{idVendor}=="2676", MODE:="0666", TAG+="uaccess", TAG+="udev-acl"
+  ```
+
+- **LabJack U3**: the LabJack exodriver (`liblabjackusb`) and, as `/etc/udev/rules.d/90-labjack.rules`:
+
+  ```
+  SUBSYSTEM!="usb_device", ACTION!="add", GOTO="labjack_rules_end"
+  ATTRS{idVendor}=="0cd5", MODE="0666", GROUP="adm"
+  LABEL="labjack_rules_end"
+  ```
+
+  `libLjack` and `libmsleep` are loaded from `/opt/lib_tomo`, which must be listed in `/etc/ld.so.conf.d/`.
+
+Then run `sudo udevadm control --reload` and replug the devices.
 
 ## Build
 
