@@ -608,10 +608,12 @@ FrameClockLatch recorded_latch(std::uint64_t camera_ns, double before_ms, double
     return latch;
 }
 
-bool estimate_is(const FrameClockMapping& clock, std::uint64_t camera_ns, double host_ms, double uncertainty_ms)
+bool estimate_is(const FrameClockMapping& clock, std::uint64_t camera_ns, double host_ms, double uncertainty_ms,
+                 double tolerance_ms = 1e-6)
 {
     const FrameClockEstimate estimate = clock.at(camera_ns);
-    return std::abs(estimate.host_ms - host_ms) < 1e-6 && std::abs(estimate.uncertainty_ms - uncertainty_ms) < 1e-6;
+    return std::abs(estimate.host_ms - host_ms) < tolerance_ms &&
+           std::abs(estimate.uncertainty_ms - uncertainty_ms) < tolerance_ms;
 }
 
 // The interval mapping's worked values (B429, rules 3; drift bounds -130 / +90 ppm). Each estimate is the middle and
@@ -654,6 +656,47 @@ void check_interval_mapping()
     for (FrameTiming& row : rows)
         row.buffer_ms = -1;
     assert(near(check_frame_timing(rows, true, 5, 244, 500, clock).latch_uncertainty_ms, 3));
+    // A pair of windows exactly at a drift bound is inside it. Binary-exact values: 3125 ms of camera time, 90 ppm of
+    // it 0.28125 ms, 130 ppm 0.40625 ms; the first window [0, 0.125]. At mid-span the bounded interval is one point,
+    // where (ii) from the first window meets (iii) from the last, and the uncertainty is the floor (the narrower
+    // half-window), not the interpolation's 0.53125 ms.
+    const FrameClockLatch narrow = recorded_latch(second, 0, 0.125);
+    const std::uint64_t end = second + 3125000000ULL, middle = second + 1562500000ULL;
+    // The least host span between the windows is +90 ppm: 3125.40625 - 0.125 = 3125.28125 ms.
+    clock = frame_clock_mapping(narrow, recorded_latch(end, 3125.40625, 3127.40625), true);
+    assert(clock.valid && clock.drift_bounded && estimate_is(clock, middle, 1562.765625, 0.0625, 1e-9));
+    // The largest host span is -130 ppm: 3124.59375 - 0 ms.
+    clock = frame_clock_mapping(narrow, recorded_latch(end, 3122.59375, 3124.59375), true);
+    assert(clock.valid && clock.drift_bounded && estimate_is(clock, middle, 1562.296875, 0.0625, 1e-9));
+    // 1 ppm beyond each bound (+91 and -131 ppm) the windows contradict the bounds: the interpolation alone.
+    clock = frame_clock_mapping(narrow, recorded_latch(end, 3125.409375, 3127.409375), true);
+    assert(clock.valid && !clock.drift_bounded && estimate_is(clock, middle, 1563.2359375, 0.53125, 1e-9));
+    clock = frame_clock_mapping(narrow, recorded_latch(end, 3122.590625, 3124.590625), true);
+    assert(clock.valid && !clock.drift_bounded && estimate_is(clock, middle, 1561.8265625, 0.53125, 1e-9));
+    // The zero-drift identity maps exactly, with no uncertainty: a frame whose exposure starts exactly its settle
+    // after dac_done is settled, and one that starts 1 ns of host time earlier is not.
+    const FrameClockMapping identity = fake_clock();
+    assert(identity.valid && identity.drift_bounded);
+    for (std::uint64_t ms = 0; ms <= 1000; ++ms) {
+        const FrameClockEstimate exact = identity.at(ms * 1000000ULL);
+        assert(exact.host_ms == static_cast<double>(ms) && exact.uncertainty_ms == 0);
+    }
+    assert(identity.at(249000000ULL).host_ms == 249 && identity.host_ms(249000000ULL) == 249);
+    std::vector<FrameTiming> settled(1);
+    settled[0].frame_id = 100;
+    settled[0].camera_timestamp_ns = 249000000ULL;
+    settled[0].dac_start_ms = 243;
+    settled[0].dac_done_ms = 244;
+    settled[0].trigger_start_ms = 249;
+    settled[0].trigger_done_ms = 249.2;
+    settled[0].buffer_ms = 261;
+    settled[0].written_ms = 271;
+    FrameTimingSummary exact_summary = check_frame_timing(settled, false, 5, 244, 500, identity);
+    assert(settled[0].exposure_start_host_ms == 249 && exact_summary.latch_uncertainty_ms == 0);
+    assert(exact_summary.unsettled_frames == 0 && exact_summary.unsettled_images.empty() && !exact_summary.suspect);
+    settled[0].dac_done_ms = 244.000001;
+    exact_summary = check_frame_timing(settled, false, 5, 244, 500, identity);
+    assert(exact_summary.unsettled_frames == 1 && exact_summary.suspect);
     // An invalid mapping has no estimate.
     const FrameClockMapping invalid = frame_clock_mapping(first, FrameClockLatch(), true);
     assert(!invalid.valid && invalid.failed && !invalid.drift_bounded);
@@ -676,7 +719,8 @@ void check_interval_containment()
     for (std::uint64_t span_ns : spans_ns) {
         for (const auto& windows : windows_ms) {
             for (int n = 0; n < 200; ++n) {
-                // The first eight cases are the corners: a drift bound, each latch at an end of its window.
+                // The first eight cases are the corners: a drift bound, each latch at an end of its window (two of
+                // them have the windows' least or largest host span exactly at the bound).
                 const bool corner = n < 8;
                 const double drift_ppm = corner ? (n & 1 ? frame_clock_drift_max_ppm : frame_clock_drift_min_ppm) :
                     frame_clock_drift_min_ppm + unit() * (frame_clock_drift_max_ppm - frame_clock_drift_min_ppm);
@@ -691,7 +735,7 @@ void check_interval_containment()
                 const FrameClockLatch last = recorded_latch(first_ns + span_ns, last_host_ms - last_at * windows[1],
                                                             last_host_ms + (1 - last_at) * windows[1]);
                 const FrameClockMapping clock = frame_clock_mapping(first, last, true);
-                assert(clock.valid && (corner || clock.drift_bounded));
+                assert(clock.valid && clock.drift_bounded);   // the corners at a drift bound included
                 const double floor_ms = std::min(first.host_after_ms - first.host_before_ms,
                                                  last.host_after_ms - last.host_before_ms) / 2;
                 for (std::uint64_t quarter = 0; quarter <= 4; ++quarter) {

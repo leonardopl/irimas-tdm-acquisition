@@ -80,7 +80,8 @@ struct FrameClockEstimate {
 // (ii) the first window carried over the camera time since the first latch at a drift inside the bounds, (iii) the same
 // from the last latch: the estimate is the intersection's midpoint, its uncertainty the half-width, never below the
 // narrower latch's half-window (a pair of windows that only just meets the bounds leaves a sliver). Two windows that
-// contradict the drift bounds (drift_bounded false) leave (i) alone, which needs the windows only.
+// contradict the drift bounds (drift_bounded false) leave (i) alone, which needs the windows only. The drift is taken as
+// one rate over the scan: a change inside it (a time-sync update during the scan) is not modelled.
 struct FrameClockMapping {
     bool valid = false;
     bool failed = false;
@@ -102,10 +103,14 @@ struct FrameClockMapping {
         const double dmin = frame_clock_drift_min_ppm, dmax = frame_clock_drift_max_ppm;
         const double x = camera_delta_ms(camera_ns, first.camera_ns);
         const double y = camera_delta_ms(camera_ns, last.camera_ns);
-        const double t = x / camera_delta_ms(last.camera_ns, first.camera_ns);
-        // Outside the latches (t < 0, t > 1) the window corners that make the interpolation widest.
-        double lo = (1 - t) * (t <= 1 ? b1 : a1) + t * (t >= 0 ? b2 : a2);
-        double hi = (1 - t) * (t <= 1 ? a1 : b1) + t * (t >= 0 ? a2 : b2);
+        const double span = camera_delta_ms(last.camera_ns, first.camera_ns);
+        const double t = x / span;   // only picks the corners
+        // (i) as a slope from a corner of the first window to one of the last, so that windows of zero width at the
+        // same rate as the camera map exactly; outside the latches (t < 0, t > 1) the corners that make it widest.
+        double lo = t < 0 ? b1 + x * ((a2 - b1) / span) : t <= 1 ? b1 + x * ((b2 - b1) / span) :
+                                                                   a1 + x * ((b2 - a1) / span);
+        double hi = t < 0 ? a1 + x * ((b2 - a1) / span) : t <= 1 ? a1 + x * ((a2 - a1) / span) :
+                                                                   b1 + x * ((a2 - b1) / span);
         if (drift_bounded) {
             lo = std::max(lo, std::max(b1 + x + std::min(x * dmin, x * dmax) * 1e-6,
                                        b2 + y + std::min(y * dmin, y * dmax) * 1e-6));
@@ -139,10 +144,13 @@ inline FrameClockMapping frame_clock_mapping(const FrameClockLatch& first, const
     mapping.scale = (last_mid - first_mid) / camera_ms;
     mapping.offset_ms = first_mid - mapping.scale * (first.camera_ns / 1000000.0);
     mapping.drift_ppm = (mapping.scale - 1) * 1000000;
-    // The host time between the latches is within [last before - first after, last after - first before].
-    mapping.drift_bounded =
-        last.host_before_ms - first.host_after_ms <= camera_ms * (1 + frame_clock_drift_max_ppm * 1e-6) &&
-        last.host_after_ms - first.host_before_ms >= camera_ms * (1 + frame_clock_drift_min_ppm * 1e-6);
+    // The host time between the latches is within [last before - first after, last after - first before]: its excess
+    // over the camera time against the drift allowance, so that a pair exactly at a bound is inside it (1e-9 ms covers
+    // the rounding, far below any timestamp's resolution).
+    const double span_min_ms = last.host_before_ms - first.host_after_ms;
+    const double span_max_ms = last.host_after_ms - first.host_before_ms;
+    mapping.drift_bounded = span_min_ms - camera_ms <= camera_ms * frame_clock_drift_max_ppm * 1e-6 + 1e-9 &&
+                            span_max_ms - camera_ms >= camera_ms * frame_clock_drift_min_ppm * 1e-6 - 1e-9;
     mapping.valid = true;
     mapping.failed = false;
     return mapping;

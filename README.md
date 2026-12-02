@@ -314,9 +314,11 @@ narrower window's half-width (the floor: two wide windows whose drift range only
 just meets the bounds leave a sliver, which says nothing about either latch).
 When the two windows contradict the bounds (`clock_drift_bounded` false in the
 JSON), only the interpolation is used: it needs the windows alone. The drift is
-about -20 ppm on the rig on a quiet day; the kernel's time sync steers the host
-clock, and the bounds allow +-110 ppm around that value (-86 ppm was recorded on
-26 Nov 2026). They are an argued band for this PC and camera, not a hard bound.
+taken as one rate over the scan (a change inside it, e.g. a time-sync update
+during the scan, is not modelled). It is about -20 ppm on the rig on a quiet
+day; the kernel's time sync steers the host clock, and the bounds allow +-110 ppm
+around that value (-86 ppm was recorded on 26 Nov 2026). They are an argued band
+for this PC and camera, not a hard bound.
 
 Next-DAC slack below minus the frame's uncertainty, or an exposure starting
 before its own DAC completion plus settle minus that uncertainty, marks the scan
@@ -440,8 +442,8 @@ column, and the settle check (unsettled frames) uses it. The summary then has
 `"settle_ms": null` with `"settle_ms_min"` and `"settle_ms_max"`, the range of
 the frames' settles; a scan's summary keeps `"settle_ms"` and has neither key.
 `read_frame_timing_csv` gives every row its own settle when the column changes
-from row to row (and -1 for the file's settle). The verdict rules did not change with it
-(still `rules_version` 2 then): with one settle the check is the same.
+from row to row (and -1 for the file's settle). The verdict rules are unchanged
+(`rules_version` 2): with one settle the check is the same.
 
 The GUI's acquisition panel starts such a run once (Advanced > FSM schedule) and
 records `SCAN_PATTERN SCHEDULE` and the schedule's file name in the run's config;
