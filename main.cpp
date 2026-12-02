@@ -1275,6 +1275,7 @@ struct AcquisitionFrameIO {
     const std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
     bool latch_supported;
     FrameClockLatch first_latch;
+    std::vector<double> first_latch_windows; // The host window of each attempt, ms (narrowest_clock_latch).
     size_t frames = 0;
     int doodle_index = 0;
     double t_last = (double)cv::getTickCount();
@@ -1324,7 +1325,8 @@ struct AcquisitionFrameIO {
             std::chrono::duration<double, std::milli>(deadline));
         std::this_thread::sleep_until(origin + ticks + std::chrono::steady_clock::duration(1));
     }
-    FrameClockLatch latch() {
+    // One latch command; narrowest_clock_latch calls it up to frame_clock_latch_attempts times.
+    FrameClockLatch latch_once() {
         FrameClockLatch result;
         if (!latch_supported)
             return result;
@@ -1344,6 +1346,16 @@ struct AcquisitionFrameIO {
         result.camera_ns = static_cast<std::uint64_t>(timestamp);
         result.valid = true;
         return result;
+    }
+    // The clock latch before and after the frame loop: the narrowest of a few attempts, no pause between them. The
+    // after-latch stays after the writer's drain (finish()): the frames are on disk and the last buffer is back, so
+    // nothing else is using the camera or the disks, while before the drain the encoder threads load every core. With
+    // two narrow latches its distance from the last frame does not matter (timing rules 3).
+    FrameClockLatch latch(std::vector<double>& windows_ms) {
+        windows_ms.clear();
+        if (!latch_supported)
+            return FrameClockLatch();
+        return narrowest_clock_latch([this] { return latch_once(); }, &windows_ms);
     }
     bool command(size_t k) {
         return WriteFsm(dac, commands[k].command_vx_v, commands[k].command_vy_v); // The loop repeats a failure.
@@ -1513,13 +1525,19 @@ struct AcquisitionFrameIO {
                 output_failed = true;
             }
         }
-        const FrameClockMapping clock = frame_clock_mapping(first_latch, latch(), latch_supported);
+        std::vector<double> last_latch_windows;
+        const FrameClockLatch last_latch = latch(last_latch_windows);
+        const FrameClockMapping clock = frame_clock_mapping(first_latch, last_latch, latch_supported);
         FrameTimingSummary summary = check_frame_timing(rows, options, clock, success);
         if (clock.failed) {
             cerr << "Warning: camera clock mapping unavailable; latch-based checks skipped" << endl;
             summary.suspect = true;
         }
         cout << endl << frame_timing_summary_line(summary) << endl;
+        if (latch_supported) {
+            cout << frame_clock_latch_line("before", first_latch, first_latch_windows) << endl;
+            cout << frame_clock_latch_line("after", last_latch, last_latch_windows) << endl;
+        }
         if (writer_figures.present)
             cout << "Frame writer: effort=" << writer_figures.effort << " workers=" << writer_figures.workers
                  << " frames=" << writer_figures.frames << " encode_ms=" << OneDecimal(writer_figures.encode_ms)
@@ -1530,6 +1548,9 @@ struct AcquisitionFrameIO {
             cerr << "Warning: camera timestamp meaning is not the exposure start; slack checks are not trustworthy" << endl;
         if (summary.latch_uncertain)
             cerr << "Warning: latch_uncertain; latch checks are inconclusive" << endl;
+        if (clock.valid && !clock.drift_bounded) // The verdict is the check's: this does not set suspect.
+            cerr << "Warning: camera clock drift outside " << frame_clock_drift_min_ppm << ".."
+                 << frame_clock_drift_max_ppm << " ppm; exposure starts mapped between the two latches only" << endl;
         // Preserve the first scan failure; a taken timing name fails an otherwise completed run.
         if (!success && output_error.empty()) output_error = hologram_incomplete;
         auto timing_output = [&](const string& name, const char* label, const string& text) {
@@ -1579,7 +1600,7 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
     cout << endl << "##-- Hologram Acquisition --##" << endl;
     AcquisitionFrameIO io(camera, stream, DAC_tiptilt, folder, commands, options, bytes_per_pixel, cv_type,
                           pixel_format_str, frame_format, jxl_effort);
-    io.first_latch = io.latch();
+    io.first_latch = io.latch(io.first_latch_windows);
     vector<FrameTiming> timing;
     const bool complete = run_frame_loop(commands.size(), options, io, timing);
     frames = io.frames;
