@@ -1,6 +1,7 @@
 #include "acquisition_protocol.h" // Must compile without any other includes first.
 #include <cassert>
 #include <climits>
+#include <cmath>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -74,11 +75,36 @@ static void arguments()
     assert(error.find('\n') == std::string::npos);
 }
 
+static bool near(double a, double b) { return std::abs(a - b) <= 1e-12; }
+
+// B430: protocol 4 scans NA_COND_LIM of the limits about their middle; zero_scaled replays the runs recorded before.
+static void scanMaps()
+{
+    const ScanMap middle = scanMap(-4.1542, 3.558, -3.128, 2.2485, 0.62);
+    assert(near(middle.factor_x, 0.2390782) && near(middle.factor_y, 0.1666715));
+    assert(near(middle.centre_x, -0.2981) && near(middle.centre_y, -0.43975));
+    const ScanMap zero = scanMap(-4.1542, 3.558, -3.128, 2.2485, 0.62, ScanCentre::zero_scaled);
+    assert(near(zero.factor_x, 0.2390782) && near(zero.factor_y, 0.1666715));
+    assert(near(zero.centre_x, -0.184822) && near(zero.centre_y, -0.272645));
+    // Limits symmetric about 0 V: both models give the same commands.
+    const ScanMap symmetric = scanMap(-3.4, 3.4, -2.5, 2.5, 0.9);
+    const ScanMap symmetric_zero = scanMap(-3.4, 3.4, -2.5, 2.5, 0.9, ScanCentre::zero_scaled);
+    assert(near(symmetric.factor_x, symmetric_zero.factor_x) && near(symmetric.factor_y, symmetric_zero.factor_y));
+    assert(near(symmetric.centre_x, symmetric_zero.centre_x) && near(symmetric.centre_y, symmetric_zero.centre_y));
+    assert(near(symmetric.centre_x, 0) && near(symmetric.centre_y, 0));
+    // A same-sign axis: the middle and the width scale; the old model's sum of magnitudes is kept for replay.
+    const double na = 0.8;
+    const ScanMap same_sign = scanMap(0.5, 4.0, -1.0, 1.0, na);
+    assert(near(same_sign.factor_x, 3.5 * na / 20) && near(same_sign.centre_x, 2.25));
+    assert(near(scanMap(0.5, 4.0, -1.0, 1.0, na, ScanCentre::zero_scaled).factor_x, 4.5 * na / 20));
+}
+
 int main()
 {
     arguments();
-    assert(session_protocol_version == 3);
-    assert(std::string(session_protocol_marker) == "TDM_SESSION_PROTOCOL=3");
+    assert(session_protocol_version == 4);
+    assert(std::string(session_protocol_marker) == "TDM_SESSION_PROTOCOL=4");
+    scanMaps();
     const std::vector<std::string> words = {"plain", "two words", "quote\"here", "back\\slash", "", "µλ波長", "a\tb", "="};
     std::string error;
     std::vector<std::string> parsed;

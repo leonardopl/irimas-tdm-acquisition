@@ -118,8 +118,8 @@ Acquisition parameters in `acquisition.conf` (or legacy `config_manip.txt`):
 | NB_HOLO | Number of holograms |
 | NXMAX | Crop half-width in Fourier bins; RANDOM_POLAR snaps to its 2 NXMAX grid. Absent: derived (CONFIG_SCHEMA 3, above) |
 | SCAN_PATTERN | Scan pattern name |
-| VXMIN/VXMAX/VYMIN/VYMAX | Mirror voltage range |
-| NA_COND_LIM | Condenser NA limit (0-1] |
+| VXMIN/VXMAX/VYMIN/VYMAX | Pupil edge, mirror X voltage (VXMIN low side, VXMAX high side) and Y voltage (VYMIN low side, VYMAX high side) |
+| NA_COND_LIM | Fraction of VXMIN..VYMAX scanned about their middle, in (0, 1] |
 | FSM_SETTLE_MS | Delay between a DAC command and its software-triggered exposure. If omitted, the generated schedule uses 5 ms when every consecutive command step is at most 0.75 V and 95 % of them at most 0.5 V, 10 ms up to 1.0 V, otherwise 100 ms. |
 | FSM_OVERLAP | 0 (default): sequential acquisition; 1: overlap the next mirror move and previous image write with the current frame transfer. Other values are errors. |
 | FSM_OVERLAP_MARGIN_US | Exposure guard added before the next mirror move, in microseconds (default 500; integer range 0-100000). |
@@ -144,11 +144,14 @@ Since 2026-10-29, FERMAT uses unsnapped spiral points with no grid and walks
 equal-area rings from the centre outwards, alternating direction in each ring.
 The commands are the same at every wavelength, independent of NXMAX.
 Recorded `fsm_frame_commands.csv` files keep older datasets correct by retaining
-their original coordinates and voltages.
+their original coordinates and voltages. Since session protocol 4 the scan is
+NA_COND_LIM of the limits about their middle; before, the limits' box was scaled
+about 0 V (the GUI still replays such runs).
 
 The cross-repository fixture `tests/fixtures/fermat_rings_rig_400.csv` records
 400 frames at VXMIN=-3.7759, VXMAX=3.9288, VYMIN=-2.7571, VYMAX=2.5481 and
-NA_COND_LIM=0.978, including the centre frame. Regenerate it from the repository
+NA_COND_LIM=0.978, including the centre frame, written by the protocol 4 builder
+(scan about the limits' middle). Regenerate it from the repository
 root with `make fermat-fixture`; the hardware-free scan-schedule test checks
 coordinates and voltages against it within 1e-9.
 

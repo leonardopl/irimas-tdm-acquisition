@@ -64,10 +64,10 @@ $(OBJDIR)/frame_writer.o: src/frame_writer.cpp include/frame_writer.h | $(OBJDIR
 $(OBJDIR)/scan_functions.o: src/scan_functions.cpp | $(OBJDIR)
 	$(CXX) -c $< $(CXXFLAGS) -o $@
 
-$(OBJDIR)/scan_schedule.o: src/scan_schedule.cpp include/scan_schedule.h include/scan_functions.h | $(OBJDIR)
+$(OBJDIR)/scan_schedule.o: src/scan_schedule.cpp include/scan_schedule.h include/scan_functions.h include/acquisition_protocol.h | $(OBJDIR)
 	$(CXX) -c $< $(CXXFLAGS) -o $@
 
-$(TEST_TARGET): tests/test_scan_schedule.cpp src/scan_schedule.cpp src/scan_functions.cpp include/scan_schedule.h include/scan_functions.h include/frame_timing.h | $(BINDIR)
+$(TEST_TARGET): tests/test_scan_schedule.cpp src/scan_schedule.cpp src/scan_functions.cpp include/scan_schedule.h include/scan_functions.h include/frame_timing.h include/acquisition_protocol.h | $(BINDIR)
 	$(CXX) $(CXXFLAGS) tests/test_scan_schedule.cpp src/scan_schedule.cpp src/scan_functions.cpp -o $@
 
 $(CONFIG_TEST_TARGET): tests/test_config_resolution.cpp src/functions.cpp src/run_folder.cpp include/functions.h include/run_folder.h include/acquisition_protocol.h | $(BINDIR)
@@ -105,7 +105,7 @@ test: test-argument-keys $(TARGET) $(TEST_TARGET) $(CONFIG_TEST_TARGET) $(FRAME_
 	./$(CAMERA_DISCOVERY_TEST_TARGET)
 	./$(ACQUISITION_PROTOCOL_TEST_TARGET)
 	./$(SESSION_TEST_TARGET) || test $$? -eq 77
-	test "$$(grep -c TDM_SESSION_PROTOCOL=3 $(TARGET))" -ge 1
+	test "$$(grep -c TDM_SESSION_PROTOCOL=4 $(TARGET))" -ge 1
 
 fermat-fixture: $(TEST_TARGET)
 	./$(TEST_TARGET) --write-fermat-fixture tests/fixtures/fermat_rings_rig_400.csv

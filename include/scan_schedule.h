@@ -14,6 +14,8 @@ struct ScanFrameCommand {
     double command_vy_v;
 };
 
+// One command per frame: row 0 the scan centre, the limits' middle; row k the pattern's normalized point k - 1 mapped by
+// acquisition_protocol::scanMap (NA_COND_LIM of the limits about their middle; session protocol 4).
 bool build_scan_frame_commands(
     const std::string& pattern,
     int frame_count,
@@ -62,8 +64,8 @@ struct FsmScheduleRow {
 const int kFsmScheduleMaxRows = 4000;
 const int kFsmScheduleMaxSettleMs = 1000;
 
-// The whole schedule checked against the run's limits (and NA_COND_LIM, which places the scan centre the mirror starts
-// at). False with one line naming the file's line and the problem; then rows is empty.
+// The whole schedule checked against the run's limits and NA_COND_LIM (the mirror starts at the scan centre, the limits'
+// middle). False with one line naming the file's line and the problem; then rows is empty.
 bool parse_fsm_schedule(
     const std::string& text,
     double vxmin,
@@ -87,8 +89,9 @@ bool read_fsm_schedule(
     std::string& error);
 
 // One command per schedule row for fsm_frame_commands.csv: image_index and scan_command_index k, the row's voltages, and
-// the normalized coordinates a scan command at those voltages would have (the inverse of the scan's volt mapping; 0 on
-// an axis whose limits are both 0 V). The rows must have passed parse_fsm_schedule with the same limits.
+// the normalized coordinates a scan command at those voltages would have (the inverse of the scan's volt mapping, centred
+// on the limits' middle; 0 on an axis whose limits are equal). The rows must have passed parse_fsm_schedule with the
+// same limits.
 bool build_fsm_schedule_frame_commands(
     const std::vector<FsmScheduleRow>& rows,
     double vxmin,

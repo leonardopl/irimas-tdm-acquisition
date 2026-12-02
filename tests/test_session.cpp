@@ -437,7 +437,7 @@ static void protocolRuns(Scratch& scratch, const string& identity, double expect
     put(first + "/sentinel", "keep until RUN");
     Child child(scratch, "protocol", launch(identity));
     const auto hello = child.reply("HELLO");
-    require(hello.values.at("protocol") == "3" && hello.values.at("camera") == identity &&
+    require(hello.values.at("protocol") == "4" && hello.values.at("camera") == identity &&
             hello.values.at("roi") == "32,0,0" && hello.values.at("format") == "Mono8", "incorrect HELLO");
     const double exposure_us = stod(hello.values.at("exposure_us"));
     require(std::isfinite(exposure_us) && exposure_us > 0 && exposure_us == expected_exposure_us,
@@ -582,6 +582,64 @@ static void randomPolarStops(Scratch& scratch, const string& identity)
             contents(child.audit) == before, "RANDOM_POLAR failure cleared files or moved hardware");
     child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
     require(child.wait() == 0, "RANDOM_POLAR failure poisoned the session"); child.cleaned();
+}
+
+// The commanded voltages of a run's fsm_frame_commands.csv, one pair per row.
+static vector<pair<double, double>> commandVolts(const string& folder)
+{
+    istringstream table(contents(folder + "/fsm_frame_commands.csv"));
+    string line;
+    require(static_cast<bool>(getline(table, line)) && line.find(",command_vx_v,command_vy_v") != string::npos,
+            "no frame command table in " + folder);
+    vector<pair<double, double>> volts;
+    while (getline(table, line)) {
+        std::replace(line.begin(), line.end(), ',', ' ');
+        istringstream fields(line);
+        double skipped = 0, x = NAN, y = NAN;
+        require(static_cast<bool>(fields >> skipped >> skipped >> skipped >> skipped >> skipped >> x >> y),
+                "bad frame command row in " + folder + ": " + line);
+        volts.push_back(make_pair(x, y));
+    }
+    return volts;
+}
+
+// B430, session protocol 4: two RUN lines that differ only in NA_COND_LIM start the mirror at the same centre, the
+// limits' middle, and scale every command's distance from it by NA_COND_LIM.
+static void scanCentreRuns(Scratch& scratch, const string& identity)
+{
+    const string wide = scratch.directory("scan-centre-0.965"), narrow = scratch.directory("scan-centre-0.62");
+    Child child(scratch, "scan-centre", launch(identity));
+    child.reply("HELLO");
+    vector<pair<double, double>> centre_moves;
+    for (const pair<string, string>& folder_na : {make_pair(wide, string("0.965")), make_pair(narrow, string("0.62"))}) {
+        auto command = run(folder_na.first, 5);
+        command.insert(command.end(), {"--VXMIN", "-4.1542", "--VXMAX", "3.558", "--VYMIN", "-3.128", "--VYMAX", "2.2485",
+                                       "--NA_COND_LIM", folder_na.second});
+        const size_t before = contents(child.audit).size();
+        child.send(command);
+        done(child, 0, 5);
+        outputs(folder_na.first, 5);
+        istringstream events(contents(child.audit).substr(before));
+        string event;
+        double x = NAN, y = NAN;
+        require(static_cast<bool>(events >> event >> x >> y) && event == "dac", "RUN did not start with a DAC write");
+        centre_moves.push_back(make_pair(x, y));
+    }
+    child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
+    require(child.wait() == 0, "scan-centre session failed"); child.cleaned();
+    const vector<pair<double, double>> a = commandVolts(wide), b = commandVolts(narrow);
+    require(a.size() == 5 && b.size() == 5, "scan-centre runs wrote the wrong row count");
+    require(a[0] == b[0], "NA_COND_LIM moved the scan centre");
+    require(std::abs(a[0].first - -0.2981) < 1e-6 && std::abs(a[0].second - -0.43975) < 1e-6,
+            "the scan centre is not the limits' middle");
+    for (const pair<double, double>& move : centre_moves)
+        require(std::abs(move.first - a[0].first) < 1e-6 && std::abs(move.second - a[0].second) < 1e-6,
+                "the mirror did not start at the scan centre");
+    const double ratio = 0.62 / 0.965;
+    for (size_t row = 1; row < a.size(); ++row)
+        require(std::abs((b[row].first - b[0].first) - ratio * (a[row].first - a[0].first)) <= 1e-6 &&
+                std::abs((b[row].second - b[0].second) - ratio * (a[row].second - a[0].second)) <= 1e-6,
+                "NA_COND_LIM did not scale row " + to_string(row) + "'s distance from the scan centre");
 }
 
 static void cliPromptStop(Scratch& scratch)
@@ -1897,6 +1955,7 @@ int main()
         protocolRuns(scratch, identity, exposure_us);
         deferredRunConfig(scratch, identity);
         randomPolarStops(scratch, identity);
+        scanCentreRuns(scratch, identity);
         cliPromptStop(scratch);
         eofAfterRun(scratch, identity);
         clearRefusals(scratch, identity);

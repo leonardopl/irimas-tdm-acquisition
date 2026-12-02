@@ -298,13 +298,15 @@ struct RunConfig {
             return false;
         }
         NAcondLim = get_val("NA_COND_LIM", manip_config_path, args);
-        tiptilt_factor_x = (abs(get_val("VXMIN", manip_config_path, args)) +
-                            abs(get_val("VXMAX", manip_config_path, args))) * NAcondLim / 20;
-        tiptilt_factor_y = (abs(get_val("VYMIN", manip_config_path, args)) +
-                            abs(get_val("VYMAX", manip_config_path, args))) * NAcondLim / 20;
+        // Protocol 4: NA_COND_LIM of the limits about their middle (the scan table's mapping, scan_schedule.cpp).
+        const acquisition_protocol::ScanMap scan_map = acquisition_protocol::scanMap(
+            get_val("VXMIN", manip_config_path, args), get_val("VXMAX", manip_config_path, args),
+            get_val("VYMIN", manip_config_path, args), get_val("VYMAX", manip_config_path, args), NAcondLim);
+        tiptilt_factor_x = float(scan_map.factor_x);
+        tiptilt_factor_y = float(scan_map.factor_y);
 
-        VfOffset.x = (get_val("VXMIN", manip_config_path, args) * NAcondLim + tiptilt_factor_x * 10);
-        VfOffset.y = (get_val("VYMIN", manip_config_path, args) * NAcondLim + tiptilt_factor_y * 10);
+        VfOffset.x = float(scan_map.centre_x);
+        VfOffset.y = float(scan_map.centre_y);
         b_AmpliRef = get_val("AMPLI_REF", ampli_ref_config_path(manip_config_path, recon_path), args);
 
         cout << "  ####################################" << endl;

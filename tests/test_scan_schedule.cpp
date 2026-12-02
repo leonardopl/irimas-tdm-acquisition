@@ -1,4 +1,5 @@
 #include "scan_schedule.h"
+#include "acquisition_protocol.h"
 #include "frame_timing.h"
 
 #include <algorithm>
@@ -180,6 +181,47 @@ void check_fermat_rig_fixture()
     assert(!std::getline(fixture, line) && fixture.eof());
 }
 
+// B430, session protocol 4: row 0 is the limits' middle and row k the centre + normalized x factor; NA_COND_LIM scales
+// the distances from the centre, never the centre.
+void check_limits_middle()
+{
+    const double vxmin = -3.7759, vxmax = 3.9288, vymin = -2.7571, vymax = 2.5481;
+    const std::vector<ScanFrameCommand> commands = fermat_rig_commands();
+    const acquisition_protocol::ScanMap map = acquisition_protocol::scanMap(vxmin, vxmax, vymin, vymax, 0.978);
+    assert(std::abs(commands[0].command_vx_v - (vxmin + vxmax) / 2) <= 1e-12);
+    assert(std::abs(commands[0].command_vy_v - (vymin + vymax) / 2) <= 1e-12);
+    for (const ScanFrameCommand& command : commands) {
+        assert(std::abs(command.command_vx_v - (map.centre_x + command.normalized_scan_x * map.factor_x)) <= 1e-12);
+        assert(std::abs(command.command_vy_v - (map.centre_y + command.normalized_scan_y * map.factor_y)) <= 1e-12);
+    }
+    std::vector<ScanFrameCommand> half;
+    std::string error;
+    assert(build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, vxmin, vxmax, vymin, vymax, 0.489, 1,
+                                     half, error));
+    assert(half.size() == commands.size());
+    assert(std::abs(half[0].command_vx_v - commands[0].command_vx_v) <= 1e-12);
+    assert(std::abs(half[0].command_vy_v - commands[0].command_vy_v) <= 1e-12);
+    for (std::size_t row = 1; row < commands.size(); ++row) {
+        assert(std::abs((half[row].command_vx_v - half[0].command_vx_v)
+                        - 0.5 * (commands[row].command_vx_v - commands[0].command_vx_v)) <= 1e-12);
+        assert(std::abs((half[row].command_vy_v - half[0].command_vy_v)
+                        - 0.5 * (commands[row].command_vy_v - commands[0].command_vy_v)) <= 1e-12);
+    }
+    // An axis whose limits are not a range is refused, as a schedule's are; equal limits hold that axis at them.
+    std::vector<ScanFrameCommand> refused(1);
+    assert(!build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, 4.0, -4.0, vymin, vymax, 0.978, 1,
+                                      refused, error));
+    assert(refused.empty() && error.find("VXMIN..VXMAX (4..-4 V) is not a range") != std::string::npos);
+    assert(!build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, vxmin, vxmax, 2.0, -2.0, 0.978, 1,
+                                      refused, error));
+    assert(refused.empty() && error.find("VYMIN..VYMAX (2..-2 V) is not a range") != std::string::npos);
+    std::vector<ScanFrameCommand> fixed_x;
+    assert(build_scan_frame_commands("FERMAT", 40, Var2D{146, 146}, 4, 1.5, 1.5, vymin, vymax, 0.978, 1,
+                                     fixed_x, error));
+    for (const ScanFrameCommand& command : fixed_x)
+        assert(command.command_vx_v == 1.5);
+}
+
 // The rig's limits (tests/fixtures/fermat_rings_rig_400.csv) as get_val reads them: float.
 const double kVxmin = float(-3.7759), kVxmax = float(3.9288), kVymin = float(-2.7571), kVymax = float(2.5481);
 const double kNaCondLim = float(0.978);
@@ -284,10 +326,10 @@ void check_fsm_schedule()
     std::vector<ScanFrameCommand> commands;
     assert(build_fsm_schedule_frame_commands(rows, kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, commands, error));
     assert(commands.size() == rows.size());
-    const double factor_x = (std::abs(kVxmin) + std::abs(kVxmax)) * kNaCondLim / 20.0;
-    const double factor_y = (std::abs(kVymin) + std::abs(kVymax)) * kNaCondLim / 20.0;
-    const double offset_x = kVxmin * kNaCondLim + factor_x * 10.0;
-    const double offset_y = kVymin * kNaCondLim + factor_y * 10.0;
+    const acquisition_protocol::ScanMap map =
+        acquisition_protocol::scanMap(kVxmin, kVxmax, kVymin, kVymax, kNaCondLim);
+    const double factor_x = map.factor_x, factor_y = map.factor_y;
+    const double offset_x = map.centre_x, offset_y = map.centre_y;
     for (std::size_t k = 0; k < rows.size(); ++k) {
         const ScanFrameCommand& command = commands[k];
         assert(command.image_index == int(k) && command.scan_command_index == int(k));
@@ -295,10 +337,10 @@ void check_fsm_schedule()
         assert(std::abs(command.normalized_scan_x * factor_x + offset_x - rows[k].vx_v) < 1e-12);
         assert(std::abs(command.normalized_scan_y * factor_y + offset_y - rows[k].vy_v) < 1e-12);
     }
-    // The scan centre maps to (0, 0); an axis with both limits at 0 V has no mapping and gets 0.
+    // The scan centre, the limits' middle, maps to (0, 0); an axis with both limits at 0 V has no mapping and gets 0.
     std::vector<FsmScheduleRow> centre(1);
-    centre[0].vx_v = offset_x;
-    centre[0].vy_v = offset_y;
+    centre[0].vx_v = (kVxmin + kVxmax) / 2;
+    centre[0].vy_v = (kVymin + kVymax) / 2;
     centre[0].settle_ms = 5;
     assert(build_fsm_schedule_frame_commands(centre, kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, commands, error));
     assert(std::abs(commands[0].normalized_scan_x) < 1e-12 && std::abs(commands[0].normalized_scan_y) < 1e-12);
@@ -357,6 +399,7 @@ int main(int argc, char* argv[])
 
     for (int frames : {2, 3, 4, 7, 40, 128, 400, 800})
         check_fermat_rings(frames);
+    check_limits_middle();
     check_fermat_rig_fixture();
     const char* patterns[] = {
         "ROSACE", "FERMAT", "ARCHIMEDE", "ANNULAR",

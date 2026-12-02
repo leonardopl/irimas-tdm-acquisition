@@ -1,6 +1,7 @@
 #pragma once
 
 // Shared acquisition program line protocol. C++11, header-only; no camera, GUI or platform dependencies.
+#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -8,8 +9,8 @@
 
 namespace acquisition_protocol {
 
-constexpr int session_protocol_version = 3; // 3: FRAME_JXL_EFFORT and the DONE writer fields (B419); 2: FRAME_FORMAT (B408)
-constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=3";
+constexpr int session_protocol_version = 4; // 4: scan commands about the limits' middle (B430); 3: FRAME_JXL_EFFORT and the DONE writer fields (B419); 2: FRAME_FORMAT (B408)
+constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=4";
 
 enum class KeyScope { LaunchOnly, Connection, Run };
 enum class ArgumentOrigin { Launch, Run };
@@ -36,11 +37,11 @@ inline const std::vector<ArgumentKey>& argumentKeys()
         {"SCAN_PATTERN", KeyScope::Run, "scan pattern name"},
         {"NB_CIRCLES_ANNULAR", KeyScope::Run, "number of circles for ANNULAR"},
         {"SCAN_SEED", KeyScope::Run, "optional unsigned seed for RANDOM_POLAR"},
-        {"VXMIN", KeyScope::Run, "minimum mirror X voltage"},
-        {"VXMAX", KeyScope::Run, "maximum mirror X voltage"},
-        {"VYMIN", KeyScope::Run, "minimum mirror Y voltage"},
-        {"VYMAX", KeyScope::Run, "maximum mirror Y voltage"},
-        {"NA_COND_LIM", KeyScope::Run, "condenser NA limit in (0, 1]"},
+        {"VXMIN", KeyScope::Run, "pupil edge, mirror X voltage, low side"},
+        {"VXMAX", KeyScope::Run, "pupil edge, mirror X voltage, high side"},
+        {"VYMIN", KeyScope::Run, "pupil edge, mirror Y voltage, low side"},
+        {"VYMAX", KeyScope::Run, "pupil edge, mirror Y voltage, high side"},
+        {"NA_COND_LIM", KeyScope::Run, "fraction of VXMIN..VYMAX scanned about their middle, in (0, 1]"},
         {"NXMAX", KeyScope::Run, "crop half-width in Fourier bins; absent: derived from CROP_NA (or NA), LAMBDA, TPCAM, RF, F_OBJ, F_TUBE, DIM_ROI"},
         {"CROP_NA", KeyScope::Run, "crop numerical aperture for derived NXMAX; absent: NA"},
         {"NA", KeyScope::Run, "objective numerical aperture used when CROP_NA is absent"},
@@ -58,6 +59,30 @@ inline const std::vector<ArgumentKey>& argumentKeys()
         {"AMPLI_REF", KeyScope::Run, "1 also records Intensite_ref.pgm (except with FSM_SCHEDULE)"}
     };
     return keys;
+}
+
+// How VXMIN..VYMAX and NA_COND_LIM become mirror commands: command = centre + factor x normalized, normalized in
+// [-10, 10]. limits_middle (protocol 4): the limits are the pupil edge and the scan is NA_COND_LIM of it about its
+// middle. zero_scaled (before protocol 4): the limits' box scaled by NA_COND_LIM about 0 V; kept to replay the runs
+// recorded then.
+enum class ScanCentre { limits_middle, zero_scaled };
+struct ScanMap { double factor_x, factor_y, centre_x, centre_y; };
+inline ScanMap scanMap(double vxmin, double vxmax, double vymin, double vymax, double na_cond_lim,
+                       ScanCentre centre = ScanCentre::limits_middle)
+{
+    ScanMap map;
+    if (centre == ScanCentre::zero_scaled) {
+        map.factor_x = (std::abs(vxmin) + std::abs(vxmax)) * na_cond_lim / 20.0;
+        map.factor_y = (std::abs(vymin) + std::abs(vymax)) * na_cond_lim / 20.0;
+        map.centre_x = vxmin * na_cond_lim + map.factor_x * 10.0;
+        map.centre_y = vymin * na_cond_lim + map.factor_y * 10.0;
+    } else {
+        map.factor_x = (vxmax - vxmin) * na_cond_lim / 20.0;
+        map.factor_y = (vymax - vymin) * na_cond_lim / 20.0;
+        map.centre_x = (vxmin + vxmax) / 2.0;
+        map.centre_y = (vymin + vymax) / 2.0;
+    }
+    return map;
 }
 
 inline bool keyAllowed(KeyScope scope, ArgumentOrigin origin, bool session_launch = false)

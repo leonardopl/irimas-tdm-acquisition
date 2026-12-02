@@ -1,4 +1,5 @@
 #include "scan_schedule.h"
+#include "acquisition_protocol.h"
 
 #include <algorithm>
 #include <cmath>
@@ -79,6 +80,14 @@ bool fail(const std::string& message, std::string& error)
     return false;
 }
 
+std::string schedule_number(double value)
+{
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text << value;
+    return text.str();
+}
+
 } // namespace
 
 bool build_scan_frame_commands(
@@ -111,6 +120,12 @@ bool build_scan_frame_commands(
         return fail("scan dimensions must be positive", error);
     if (!finite_pair(vxmin, vxmax) || !finite_pair(vymin, vymax))
         return fail("voltage limits must be finite", error);
+    if (vxmin > vxmax)
+        return fail("VXMIN..VXMAX (" + schedule_number(vxmin) + ".." + schedule_number(vxmax) + " V) is not a range",
+                    error);
+    if (vymin > vymax)
+        return fail("VYMIN..VYMAX (" + schedule_number(vymin) + ".." + schedule_number(vymax) + " V) is not a range",
+                    error);
     if (!std::isfinite(na_cond_lim) || na_cond_lim <= 0.0 || na_cond_lim > 1.0)
         return fail("NA_COND_LIM must be in (0, 1]", error);
     if (pattern == "ANNULAR" && !annular_counts_fit(frame_count, annular_circle_count))
@@ -145,10 +160,10 @@ bool build_scan_frame_commands(
     } else if (pattern == "STAR")
         scan_star(rho, frame_count, 3, generated);
 
-    const double factor_x = (std::abs(vxmin) + std::abs(vxmax)) * na_cond_lim / 20.0;
-    const double factor_y = (std::abs(vymin) + std::abs(vymax)) * na_cond_lim / 20.0;
-    const double offset_x = vxmin * na_cond_lim + factor_x * 10.0;
-    const double offset_y = vymin * na_cond_lim + factor_y * 10.0;
+    // Protocol 4: NA_COND_LIM of the limits about their middle.
+    const acquisition_protocol::ScanMap map = acquisition_protocol::scanMap(vxmin, vxmax, vymin, vymax, na_cond_lim);
+    const double factor_x = map.factor_x, factor_y = map.factor_y;
+    const double offset_x = map.centre_x, offset_y = map.centre_y;
     if (!finite_pair(offset_x, offset_y)
         || std::abs(offset_x) > kCommandLimit || std::abs(offset_y) > kCommandLimit)
         return fail("centre voltage lies outside the DAC range", error);
@@ -266,14 +281,6 @@ const std::streamoff kFsmScheduleMaxBytes = 8 << 20;
 // get_val reads the limits as float: a schedule voltage written as the config's limit can lie just outside them.
 const double kFsmScheduleLimitToleranceVolts = 1e-6;
 
-std::string schedule_number(double value)
-{
-    std::ostringstream text;
-    text.imbue(std::locale::classic());
-    text << value;
-    return text.str();
-}
-
 bool schedule_line_fail(std::size_t line, const std::string& message, std::vector<FsmScheduleRow>& rows,
                         std::string& error)
 {
@@ -333,7 +340,7 @@ bool parse_fsm_schedule(
         return fail("VYMIN..VYMAX (" + schedule_number(vymin) + ".." + schedule_number(vymax) +
                     " V) is not a range inside +/-10 V", error);
     if (!std::isfinite(na_cond_lim) || na_cond_lim <= 0.0 || na_cond_lim > 1.0)
-        return fail("NA_COND_LIM must be in (0, 1]: it places the scan centre the mirror starts at", error);
+        return fail("NA_COND_LIM must be in (0, 1]", error);
     bool header = false;
     std::size_t line_number = 0;
     for (std::size_t from = 0; from < text.size();) {
@@ -448,11 +455,11 @@ bool build_fsm_schedule_frame_commands(
     if (!schedule_axis(vxmin, vxmax) || !schedule_axis(vymin, vymax)
         || !std::isfinite(na_cond_lim) || na_cond_lim <= 0.0 || na_cond_lim > 1.0)
         return fail("invalid FSM schedule limits", error);
-    // The scan's mapping (build_scan_frame_commands): command = normalized * factor + offset.
-    const double factor_x = (std::abs(vxmin) + std::abs(vxmax)) * na_cond_lim / 20.0;
-    const double factor_y = (std::abs(vymin) + std::abs(vymax)) * na_cond_lim / 20.0;
-    const double offset_x = vxmin * na_cond_lim + factor_x * 10.0;
-    const double offset_y = vymin * na_cond_lim + factor_y * 10.0;
+    // The scan's mapping (build_scan_frame_commands): command = normalized * factor + offset, the offset the limits'
+    // middle.
+    const acquisition_protocol::ScanMap map = acquisition_protocol::scanMap(vxmin, vxmax, vymin, vymax, na_cond_lim);
+    const double factor_x = map.factor_x, factor_y = map.factor_y;
+    const double offset_x = map.centre_x, offset_y = map.centre_y;
     commands.reserve(rows.size());
     for (std::size_t k = 0; k < rows.size(); ++k) {
         const FsmScheduleRow& row = rows[k];
