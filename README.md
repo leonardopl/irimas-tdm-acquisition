@@ -291,27 +291,56 @@ depends on these diagnostics. Failure to write diagnostic files only warns.
 
 When the camera provides `TimestampLatch` and `TimestampLatchValue` (nanoseconds),
 the program records a camera/host latch before and after the loop. Host times just
-before and after each command bound its uncertainty. The two window midpoints
-give the clock offset and linear drift. Exposure timestamps are interpreted as
-exposure starts. Next-DAC slack below minus the latch uncertainty, or an exposure
-starting before its own DAC completion plus settle minus that uncertainty, marks
-the scan suspect. The raw minimum slack is still reported. These checks use midpoint
-estimates; the latch uncertainty is reported on stdout and in the JSON. Without these nodes,
-latch checks are skipped and the summary says `latch=absent`. Present nodes whose
-latch or clock mapping fails report `latch=failed`. Uncertainty above 0.5 ms, or
-any finite `next_dac_slack_ms` in `[-uncertainty, uncertainty)`, makes the summary suspect
-with the note `latch_uncertain`: latch checks are inconclusive. This applies in both
-modes. Slack below minus the uncertainty is a proven negative-slack violation and
-does not itself set `latch_uncertain`. The absolute 0.5 ms cap also guards the settle
-check, whose margin cannot be validated from next-DAC slack.
+before and after a latch command bound when it happened: the latch window. Each
+latch is taken up to 5 times and the one with the narrowest window is kept; a
+window of at most 0.25 ms ends the attempts, and so does a latch command that
+fails (`narrowest_clock_latch`). One line per latch lists them on stdout:
+
+```text
+[frame-timing] latch_before attempts=3 kept_window_ms=0.192 windows_ms=1.712,0.305,0.192
+```
+
+Exposure timestamps are interpreted as exposure starts and mapped to host time
+as an interval, from the two windows and bounds on the camera/host drift (host
+elapsed / camera elapsed - 1 between -130 and +90 ppm:
+`frame_clock_drift_min_ppm`, `frame_clock_drift_max_ppm`). A frame's interval is
+the intersection of three: the two windows interpolated at its camera time, the
+first window carried over the camera time since the first latch at a drift inside
+the bounds, and the same from the last latch. The estimate is the interval's
+middle. Each frame has its own uncertainty, the interval's half-width: near a
+narrow latch that latch's half-window plus 110 ppm of the camera time to it
+(0.11 ms per second), until the other window cuts in. It is never below the
+narrower window's half-width (the floor: two wide windows whose drift range only
+just meets the bounds leave a sliver, which says nothing about either latch).
+When the two windows contradict the bounds (`clock_drift_bounded` false in the
+JSON), only the interpolation is used: it needs the windows alone. The drift is
+about -20 ppm on the rig on a quiet day; the kernel's time sync steers the host
+clock, and the bounds allow +-110 ppm around that value (-86 ppm was recorded on
+26 Nov 2026). They are an argued band for this PC and camera, not a hard bound.
+
+Next-DAC slack below minus the frame's uncertainty, or an exposure starting
+before its own DAC completion plus settle minus that uncertainty, marks the scan
+suspect. The raw minimum slack is still reported. The `latch_uncertainty_ms` on
+stdout and in the JSON is the largest uncertainty of a frame that arrived. Without
+the latch nodes, latch checks are skipped and the summary says `latch=absent`.
+Present nodes whose latch or clock mapping fails report `latch=failed` (one valid
+latch alone gives no mapping). A `latch_uncertainty_ms` above 0.5 ms, or any
+finite `next_dac_slack_ms` in `[-uncertainty, uncertainty)` of its frame, makes
+the summary suspect with the note `latch_uncertain`: latch checks are
+inconclusive. This applies in both modes. Slack below minus the uncertainty
+counts as a negative-slack frame and does not itself set `latch_uncertain`. The
+absolute 0.5 ms cap also guards the settle check, whose margin cannot be
+validated from next-DAC slack.
 
 The summary also reports median/minimum/maximum trigger-to-exposure delays in ms,
 relative to both `trigger_start_ms` (`trigger_start_delay_*_ms`) and
 `trigger_done_ms` (`trigger_done_delay_*_ms`). The expected exposure start is between
 those host trigger times. If the median delay from trigger start is below minus
-the latch uncertainty or above the median trigger-call duration plus uncertainty
-plus 1 ms, the summary is suspect and notes that the timestamp meaning is not the
-exposure start, making slack checks untrustworthy.
+the latch uncertainty (the reported one) or above the median trigger-call duration
+plus that uncertainty plus 1 ms, the summary is suspect and notes that the
+timestamp meaning is not the exposure start, making slack checks untrustworthy.
+A single delay may be negative by less than its frame's uncertainty: the estimate
+is the middle of an interval.
 
 Both modes check consecutive frame ids (including duplicates/backward ids),
 report `spacing_dev_median_ms` and `spacing_dev_max_ms` as the signed median and
@@ -327,12 +356,19 @@ command against trigger return plus exposure plus margin. The summary on stdout 
 ```
 
 `frame_timing_summary.json` contains the same fields, plus the median deviation,
-violation counts, affected image indices, clock offset, drift in ppm, latch
-uncertainty in ms and both raw camera/host latch windows.
+violation counts, affected image indices, latch uncertainty in ms and both raw
+camera/host latch windows (`latch_before`, `latch_after`), each with `attempts`,
+the number of latch commands sent for it. `clock_offset_ms` and
+`clock_drift_ppm` are the line through the two window midpoints, diagnostics that
+no check uses; `clock_drift_bounded` (after `clock_drift_ppm`; `null` without a
+mapping) says whether the two windows allow a drift inside the bounds.
 Its first key, `rules_version`, is the version of the verdict rules that wrote it
-(`frame_timing_rules_version` in `include/frame_timing.h`; 2 since 29 Oct 2026: the
-latch and spacing rules of that day and the `dac_*` keys). Summaries without it were
-written under version 1 (before those rules), and a reader can re-check them:
+(`frame_timing_rules_version` in `include/frame_timing.h`; 3 since B429, 2 Dec
+2026: the interval mapping above with each frame's own uncertainty, and the keys
+`attempts` and `clock_drift_bounded`; 2 from 29 Oct 2026: the latch and spacing
+rules of that day and the `dac_*` keys, with one uncertainty for every frame, the
+larger half-window, around the midpoint line). Summaries without it were
+written under version 1 (before those rules), and a reader can re-check older ones:
 `read_frame_timing_csv` reads `frame_timing.csv` back and `recheck_frame_timing`
 runs today's check on its rows with the summary's settings and latch windows (the
 GUI shows that verdict and never rewrites the file). Bump
@@ -404,8 +440,8 @@ column, and the settle check (unsettled frames) uses it. The summary then has
 `"settle_ms": null` with `"settle_ms_min"` and `"settle_ms_max"`, the range of
 the frames' settles; a scan's summary keeps `"settle_ms"` and has neither key.
 `read_frame_timing_csv` gives every row its own settle when the column changes
-from row to row (and -1 for the file's settle). The verdict rules are unchanged
-(`rules_version` 2): with one settle the check is the same.
+from row to row (and -1 for the file's settle). The verdict rules did not change with it
+(still `rules_version` 2 then): with one settle the check is the same.
 
 The GUI's acquisition panel starts such a run once (Advanced > FSM schedule) and
 records `SCAN_PATTERN SCHEDULE` and the schedule's file name in the run's config;

@@ -19,9 +19,20 @@
 // The version of check_frame_timing's verdict rules, written into frame_timing_summary.json as "rules_version" (a summary
 // without the key counts as 1). 1: before a6e7f77 (the overlap latch rule and the trigger-done spacing made good scans
 // suspect); 2: a6e7f77's latch and spacing rules, and B206's dac_* keys (they do not change the verdict of a scan
-// without DAC failures). Bump it whenever check_frame_timing's verdict rules change: readers re-check older summaries from
-// frame_timing.csv (recheck_frame_timing). This header is copied byte-identical into the qwlsi-gui repository.
-constexpr int frame_timing_rules_version = 2;
+// without DAC failures); 3: B429, the interval clock mapping (each frame's own uncertainty from the two latch windows and
+// the drift bounds) and the keys `attempts` and `clock_drift_bounded`. Bump it whenever check_frame_timing's verdict rules
+// change: readers re-check older summaries from frame_timing.csv (recheck_frame_timing). This header is copied
+// byte-identical into the qwlsi-gui repository.
+constexpr int frame_timing_rules_version = 3;
+// The drift bounds: the drift is about -20 ppm on the rig on a quiet day (Oct-Nov 2026). The host's steady_clock is
+// steered by the kernel's time sync, and the bounds allow +-110 ppm around it: the response to one time-sync sample
+// wrong by half its 88 ms round trip (-86 ppm was recorded on 26 Nov 2026). An argued band for this PC and camera, not
+// a hard bound (qwlsi-gui `docs/validation/frame-timing-rules-3-2026-12-02.md`).
+constexpr double frame_clock_drift_min_ppm = -130;     // host elapsed / camera elapsed - 1, in ppm
+constexpr double frame_clock_drift_max_ppm = 90;
+constexpr double frame_clock_uncertainty_cap_ms = 0.5; // a larger latch uncertainty leaves the latch checks inconclusive
+constexpr int frame_clock_latch_attempts = 5;          // latch commands sent at most for one latch
+constexpr double frame_clock_latch_good_window_ms = 0.25; // a host window this narrow ends the attempts
 
 struct FrameTiming {
     std::size_t image_index = 0;
@@ -49,6 +60,7 @@ struct FrameClockLatch {
     std::uint64_t camera_ns = 0;
     double host_before_ms = 0;
     double host_after_ms = 0;
+    int attempts = 1;               // latch commands sent for it (narrowest_clock_latch)
 };
 
 inline double camera_delta_ms(std::uint64_t a, std::uint64_t b)
@@ -57,19 +69,55 @@ inline double camera_delta_ms(std::uint64_t a, std::uint64_t b)
     return a >= b ? (a - b) / 1000000.0 : -((b - a) / 1000000.0);
 }
 
+struct FrameClockEstimate {
+    double host_ms;
+    double uncertainty_ms;
+};
+
+// Camera time to host time from two latches. A frame's host time is bounded by a fact and an assumption: each latch
+// happened inside its host window [host_before_ms, host_after_ms], and the camera/host drift is taken to lie in
+// [frame_clock_drift_min_ppm, frame_clock_drift_max_ppm]. at() intersects (i) the interpolation of the two windows,
+// (ii) the first window carried over the camera time since the first latch at a drift inside the bounds, (iii) the same
+// from the last latch: the estimate is the intersection's midpoint, its uncertainty the half-width, never below the
+// narrower latch's half-window (a pair of windows that only just meets the bounds leaves a sliver). Two windows that
+// contradict the drift bounds (drift_bounded false) leave (i) alone, which needs the windows only.
 struct FrameClockMapping {
     bool valid = false;
     bool failed = false;
     FrameClockLatch first, last;
+    // Diagnostics that no check uses: the line through the two window midpoints.
     double scale = 1;
     double offset_ms = 0;
     double drift_ppm = 0;
-    double uncertainty_ms = 0;
+    // The two windows allow a drift inside the bounds.
+    bool drift_bounded = false;
 
-    double host_ms(std::uint64_t camera_ns) const {
-        return (first.host_before_ms + first.host_after_ms) / 2 +
-               scale * camera_delta_ms(camera_ns, first.camera_ns);
+    FrameClockEstimate at(std::uint64_t camera_ns) const {
+        FrameClockEstimate estimate = {std::numeric_limits<double>::quiet_NaN(),
+                                       std::numeric_limits<double>::quiet_NaN()};
+        if (!valid)
+            return estimate;
+        const double b1 = first.host_before_ms, a1 = first.host_after_ms;
+        const double b2 = last.host_before_ms, a2 = last.host_after_ms;
+        const double dmin = frame_clock_drift_min_ppm, dmax = frame_clock_drift_max_ppm;
+        const double x = camera_delta_ms(camera_ns, first.camera_ns);
+        const double y = camera_delta_ms(camera_ns, last.camera_ns);
+        const double t = x / camera_delta_ms(last.camera_ns, first.camera_ns);
+        // Outside the latches (t < 0, t > 1) the window corners that make the interpolation widest.
+        double lo = (1 - t) * (t <= 1 ? b1 : a1) + t * (t >= 0 ? b2 : a2);
+        double hi = (1 - t) * (t <= 1 ? a1 : b1) + t * (t >= 0 ? a2 : b2);
+        if (drift_bounded) {
+            lo = std::max(lo, std::max(b1 + x + std::min(x * dmin, x * dmax) * 1e-6,
+                                       b2 + y + std::min(y * dmin, y * dmax) * 1e-6));
+            hi = std::min(hi, std::min(a1 + x + std::max(x * dmin, x * dmax) * 1e-6,
+                                       a2 + y + std::max(y * dmin, y * dmax) * 1e-6));
+        }
+        estimate.host_ms = (lo + hi) / 2;
+        estimate.uncertainty_ms = std::max((hi - lo) / 2, std::min(a1 - b1, a2 - b2) / 2);
+        return estimate;
     }
+
+    double host_ms(std::uint64_t camera_ns) const { return at(camera_ns).host_ms; }
 };
 
 inline FrameClockMapping frame_clock_mapping(const FrameClockLatch& first, const FrameClockLatch& last,
@@ -87,15 +135,75 @@ inline FrameClockMapping frame_clock_mapping(const FrameClockLatch& first, const
         return mapping;
     const double first_mid = (first.host_before_ms + first.host_after_ms) / 2;
     const double last_mid = (last.host_before_ms + last.host_after_ms) / 2;
-    mapping.scale = (last_mid - first_mid) / camera_delta_ms(last.camera_ns, first.camera_ns);
+    const double camera_ms = camera_delta_ms(last.camera_ns, first.camera_ns);
+    mapping.scale = (last_mid - first_mid) / camera_ms;
     mapping.offset_ms = first_mid - mapping.scale * (first.camera_ns / 1000000.0);
     mapping.drift_ppm = (mapping.scale - 1) * 1000000;
-    // For interpolated frames, the larger half-window bounds the midpoint mapping's uncertainty.
-    mapping.uncertainty_ms = std::max(first.host_after_ms - first.host_before_ms,
-                                    last.host_after_ms - last.host_before_ms) / 2;
+    // The host time between the latches is within [last before - first after, last after - first before].
+    mapping.drift_bounded =
+        last.host_before_ms - first.host_after_ms <= camera_ms * (1 + frame_clock_drift_max_ppm * 1e-6) &&
+        last.host_after_ms - first.host_before_ms >= camera_ms * (1 + frame_clock_drift_min_ppm * 1e-6);
     mapping.valid = true;
     mapping.failed = false;
     return mapping;
+}
+
+// Up to frame_clock_latch_attempts latches through take() (one latch command: a FrameClockLatch, invalid when it
+// failed); the valid one with the narrowest host window is kept. Stops at a window of at most
+// frame_clock_latch_good_window_ms, and at the first attempt that failed (a failing camera is not asked again).
+// attempts = the calls made. windows_ms (when given) receives each attempt's window, NaN for a failed one.
+template <class TakeLatch>
+inline FrameClockLatch narrowest_clock_latch(TakeLatch take, std::vector<double>* windows_ms = NULL)
+{
+    FrameClockLatch kept;
+    double kept_window_ms = std::numeric_limits<double>::infinity();
+    int attempts = 0;
+    if (windows_ms)
+        windows_ms->clear();
+    while (attempts < frame_clock_latch_attempts) {
+        const FrameClockLatch latch = take();
+        ++attempts;
+        const bool ok = latch.valid && std::isfinite(latch.host_before_ms) && std::isfinite(latch.host_after_ms) &&
+                        latch.host_after_ms >= latch.host_before_ms;
+        const double window_ms = ok ? latch.host_after_ms - latch.host_before_ms :
+                                      std::numeric_limits<double>::quiet_NaN();
+        if (windows_ms)
+            windows_ms->push_back(window_ms);
+        if (!ok)
+            break;
+        if (window_ms < kept_window_ms) {   // a tie keeps the earlier attempt
+            kept = latch;
+            kept_window_ms = window_ms;
+        }
+        if (window_ms <= frame_clock_latch_good_window_ms)
+            break;
+    }
+    kept.attempts = attempts;
+    return kept;
+}
+
+// "[frame-timing] latch_before attempts=3 kept_window_ms=0.192 windows_ms=1.712,0.305,0.192" (name: "before" /
+// "after"; three decimals; a failed attempt prints "failed"; kept_window_ms=na for an invalid latch).
+inline std::string frame_clock_latch_line(const char* name, const FrameClockLatch& latch,
+                                          const std::vector<double>& windows_ms)
+{
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text << std::fixed << std::setprecision(3) << "[frame-timing] latch_" << name << " attempts=" << latch.attempts
+         << " kept_window_ms=";
+    if (latch.valid)
+        text << latch.host_after_ms - latch.host_before_ms;
+    else
+        text << "na";
+    text << " windows_ms=";
+    for (std::size_t i = 0; i < windows_ms.size(); ++i) {
+        text << (i ? "," : "");
+        if (std::isfinite(windows_ms[i]))
+            text << windows_ms[i];
+        else
+            text << "failed";
+    }
+    return text.str();
 }
 
 inline const char* frame_clock_latch_status(const FrameClockMapping& clock)
@@ -152,11 +260,14 @@ struct FrameTimingSummary {
     bool latch_uncertain = false;
     bool suspect = false;
     FrameClockMapping clock;
+    // The largest uncertainty of an arrived frame's exposure start (FrameClockMapping::at); NaN without a valid clock.
+    double latch_uncertainty_ms = std::numeric_limits<double>::quiet_NaN();
 };
 
 // Pure apart from filling the two derived row columns. Spacing excess above 0.5 ms warns;
-// good runs on 29 Oct had zero excess. Slack and settle checks allow the latch uncertainty. A row with its own settle_ms
-// (>= 0) is checked against it, any other against settle_ms: a run with one settle gets the same verdict either way.
+// good runs on 29 Oct had zero excess. Slack and settle checks allow the frame's own latch uncertainty
+// (FrameClockMapping::at). A row with its own settle_ms (>= 0) is checked against it, any other against settle_ms: a run
+// with one settle gets the same verdict either way.
 inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, bool overlap,
                                              int settle_ms, double exposure_us, int margin_us,
                                              const FrameClockMapping& clock = FrameClockMapping(),
@@ -169,8 +280,6 @@ inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, boo
     summary.exposure_us = exposure_us;
     summary.margin_us = margin_us;
     summary.clock = clock;
-    // The absolute cap also guards settling, which next-DAC slack cannot validate.
-    summary.latch_uncertain = clock.valid && clock.uncertainty_ms > 0.5;
     summary.suspect = !scan_complete || clock.failed;
     std::vector<double> deviations;
     std::vector<double> trigger_start_delays, trigger_done_delays, trigger_durations;
@@ -219,23 +328,27 @@ inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, boo
             rows[k + 1].dac_start_ms - row.trigger_done_ms + 1e-9 < (exposure_us + margin_us) / 1000.0)
             ++summary.overlap_violations;
         if (clock.valid) {
-            row.exposure_start_host_ms = clock.host_ms(row.camera_timestamp_ns);
+            const FrameClockEstimate start = clock.at(row.camera_timestamp_ns);
+            const double uncertainty_ms = start.uncertainty_ms;
+            row.exposure_start_host_ms = start.host_ms;
+            if (!(summary.latch_uncertainty_ms >= uncertainty_ms))
+                summary.latch_uncertainty_ms = uncertainty_ms;
             trigger_start_delays.push_back(row.exposure_start_host_ms - row.trigger_start_ms);
             trigger_done_delays.push_back(row.exposure_start_host_ms - row.trigger_done_ms);
             trigger_durations.push_back(row.trigger_done_ms - row.trigger_start_ms);
-            if (row.exposure_start_host_ms < row.dac_done_ms + frame_settle_ms - clock.uncertainty_ms) {
+            if (row.exposure_start_host_ms < row.dac_done_ms + frame_settle_ms - uncertainty_ms) {
                 ++summary.unsettled_frames;
                 summary.unsettled_images.push_back(row.image_index);
             }
             if (k + 1 < rows.size() && std::isfinite(exposure_us) && exposure_us > 0) {
                 row.next_dac_slack_ms = rows[k + 1].dac_start_ms -
                                         (row.exposure_start_host_ms + exposure_us / 1000.0);
-                if (std::isfinite(row.next_dac_slack_ms) && row.next_dac_slack_ms >= -clock.uncertainty_ms &&
-                    row.next_dac_slack_ms < clock.uncertainty_ms)
+                if (std::isfinite(row.next_dac_slack_ms) && row.next_dac_slack_ms >= -uncertainty_ms &&
+                    row.next_dac_slack_ms < uncertainty_ms)
                     summary.latch_uncertain = true;
                 if (!std::isfinite(summary.min_slack_ms) || row.next_dac_slack_ms < summary.min_slack_ms)
                     summary.min_slack_ms = row.next_dac_slack_ms;
-                if (row.next_dac_slack_ms < -clock.uncertainty_ms) {
+                if (row.next_dac_slack_ms < -uncertainty_ms) {
                     ++summary.negative_slack_frames;
                     summary.negative_slack_images.push_back(row.image_index);
                 }
@@ -248,12 +361,20 @@ inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, boo
         summary.spacing_dev_median_ms = deviations.size() % 2 ? deviations[middle] :
                                         (deviations[middle - 1] + deviations[middle]) / 2;
     }
+    if (clock.valid) {
+        // No frame arrived: the uncertainty at the first latch.
+        if (trigger_start_delays.empty())
+            summary.latch_uncertainty_ms = clock.at(clock.first.camera_ns).uncertainty_ms;
+        // The absolute cap also guards settling, which next-DAC slack cannot validate.
+        summary.latch_uncertain = summary.latch_uncertain ||
+                                  summary.latch_uncertainty_ms > frame_clock_uncertainty_cap_ms + 1e-9;
+    }
     summary.trigger_start_delay = frame_delay_statistics(trigger_start_delays);
     summary.trigger_done_delay = frame_delay_statistics(trigger_done_delays);
     if (!trigger_start_delays.empty()) {
         const double trigger_duration_median_ms = frame_delay_statistics(trigger_durations).median_ms;
-        summary.timestamp_meaning_suspect = summary.trigger_start_delay.median_ms < -clock.uncertainty_ms ||
-            summary.trigger_start_delay.median_ms > trigger_duration_median_ms + clock.uncertainty_ms + 1;
+        summary.timestamp_meaning_suspect = summary.trigger_start_delay.median_ms < -summary.latch_uncertainty_ms ||
+            summary.trigger_start_delay.median_ms > trigger_duration_median_ms + summary.latch_uncertainty_ms + 1;
     }
     summary.suspect = summary.suspect || summary.id_gaps || summary.timestamp_errors ||
                       summary.spacing_dev_max_ms > 0.5 || summary.overlap_violations ||
@@ -286,7 +407,7 @@ inline std::string frame_timing_summary_line(const FrameTimingSummary& summary)
          << " trigger_done_delay_median_ms=" << frame_timing_number(summary.trigger_done_delay.median_ms, "na")
          << " trigger_done_delay_min_ms=" << frame_timing_number(summary.trigger_done_delay.min_ms, "na")
          << " trigger_done_delay_max_ms=" << frame_timing_number(summary.trigger_done_delay.max_ms, "na")
-         << " latch_uncertainty_ms=" << frame_timing_number(summary.clock.valid ? summary.clock.uncertainty_ms : NAN, "na")
+         << " latch_uncertainty_ms=" << frame_timing_number(summary.clock.valid ? summary.latch_uncertainty_ms : NAN, "na")
          << " latch=" << frame_clock_latch_status(summary.clock)
          << " verdict=" << (summary.suspect ? "suspect" : "ok");
     if (summary.timestamp_meaning_suspect)
@@ -303,7 +424,8 @@ inline std::string frame_clock_latch_json(const FrameClockLatch& latch)
     std::ostringstream text;
     text << "{\"camera_timestamp_ns\": " << latch.camera_ns
          << ", \"host_before_ms\": " << frame_timing_number(latch.host_before_ms)
-         << ", \"host_after_ms\": " << frame_timing_number(latch.host_after_ms) << "}";
+         << ", \"host_after_ms\": " << frame_timing_number(latch.host_after_ms)
+         << ", \"attempts\": " << latch.attempts << "}";
     return text.str();
 }
 
@@ -372,7 +494,8 @@ inline std::string frame_timing_summary_json(const FrameTimingSummary& summary)
          << ",\n  \"dac_write_failed\": " << (summary.dac_write_failed ? "true" : "false")
          << ",\n  \"clock_offset_ms\": " << frame_timing_number(summary.clock.valid ? summary.clock.offset_ms : NAN)
          << ",\n  \"clock_drift_ppm\": " << frame_timing_number(summary.clock.valid ? summary.clock.drift_ppm : NAN)
-         << ",\n  \"latch_uncertainty_ms\": " << frame_timing_number(summary.clock.valid ? summary.clock.uncertainty_ms : NAN)
+         << ",\n  \"clock_drift_bounded\": " << (summary.clock.valid ? (summary.clock.drift_bounded ? "true" : "false") : "null")
+         << ",\n  \"latch_uncertainty_ms\": " << frame_timing_number(summary.clock.valid ? summary.latch_uncertainty_ms : NAN)
          << ",\n  \"latch_before\": " << frame_clock_latch_json(summary.clock.first)
          << ",\n  \"latch_after\": " << frame_clock_latch_json(summary.clock.last)
          << ",\n  \"id_gap_after_images\": " << frame_timing_indices_json(summary.id_gap_after_images)
