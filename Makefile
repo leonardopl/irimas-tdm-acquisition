@@ -46,6 +46,8 @@ SESSION_TEST_TARGET = $(BINDIR)/test_session
 RUN_FOLDER_TEST_TARGET = $(BINDIR)/test_run_folder
 FRAME_WRITER_TEST_TARGET = $(BINDIR)/test_frame_writer
 
+all: $(TARGET)
+
 $(TARGET): $(OBJS) | $(BINDIR)
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
@@ -116,4 +118,4 @@ $(OBJDIR) $(BINDIR):
 clean:
 	rm -f $(OBJDIR)/*.o $(TARGET) $(TEST_TARGET) $(CONFIG_TEST_TARGET) $(FRAME_LOOP_TEST_TARGET) $(CAMERA_DISCOVERY_TEST_TARGET) $(ACQUISITION_PROTOCOL_TEST_TARGET) $(SESSION_TEST_TARGET) $(RUN_FOLDER_TEST_TARGET) $(FRAME_WRITER_TEST_TARGET)
 
-.PHONY: clean test test-argument-keys fermat-fixture
+.PHONY: all clean test test-argument-keys fermat-fixture

@@ -625,6 +625,18 @@ static void scanCentreRuns(Scratch& scratch, const string& identity)
         require(static_cast<bool>(events >> event >> x >> y) && event == "dac", "RUN did not start with a DAC write");
         centre_moves.push_back(make_pair(x, y));
     }
+    // The limits are compared as doubles: float would read 4.0000001..4 as a fixed X axis and run (Astra F2).
+    const string reversed = scratch.directory("scan-centre-reversed");
+    put(reversed + "/sentinel", "untouched");
+    auto command = run(reversed, 5);
+    command.insert(command.end(), {"--VXMIN", "4.0000001", "--VXMAX", "4"});
+    const string before = contents(child.audit);
+    child.send(command);
+    const string refusal = done(child, 1, 0).values.at("error");
+    require(refusal.find("VXMIN..VXMAX (") != string::npos && refusal.find("is not a range") != string::npos,
+            "limits reversed by less than float resolution were not refused: " + refusal);
+    require(contents(reversed + "/sentinel") == "untouched" && files(reversed).size() == 1 &&
+            contents(child.audit) == before, "the reversed-limit RUN cleared files or moved hardware");
     child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
     require(child.wait() == 0, "scan-centre session failed"); child.cleaned();
     const vector<pair<double, double>> a = commandVolts(wide), b = commandVolts(narrow);

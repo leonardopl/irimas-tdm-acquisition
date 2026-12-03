@@ -222,6 +222,16 @@ struct RunConfig {
             return false;
         }
 
+        // The four limits and NA_COND_LIM, read once per RUN as doubles: the schedule, the scan table and its DAC checks,
+        // and the first mirror move (VfOffset) all use these values, and the reversed-range checks see them unnarrowed
+        // (get_val's float read --VXMIN 4.0000001 --VXMAX 4 as a fixed axis). An absent key reads 0, as get_val's did.
+        double vxmin = 0, vxmax = 0, vymin = 0, vymax = 0, na_cond_lim = 0;
+        get_double("VXMIN", manip_config_path, args, vxmin);
+        get_double("VXMAX", manip_config_path, args, vxmax);
+        get_double("VYMIN", manip_config_path, args, vymin);
+        get_double("VYMAX", manip_config_path, args, vymax);
+        get_double("NA_COND_LIM", manip_config_path, args, na_cond_lim);
+
         // B199: an FSM schedule (the settle probe) replaces the scan pattern and NB_HOLO. The whole file is read and checked
         // here, before the acquis folder is cleared and before anything moves; a refused schedule stops the run.
         // Only from the command line (the GUI's one-shot probe field): a key left in the live acquisition.conf would turn every
@@ -233,10 +243,7 @@ struct RunConfig {
         if (fsm_schedule)
         {
             string schedule_read_error;
-            if (!read_fsm_schedule(fsm_schedule_path,
-                                   get_val("VXMIN", manip_config_path, args), get_val("VXMAX", manip_config_path, args),
-                                   get_val("VYMIN", manip_config_path, args), get_val("VYMAX", manip_config_path, args),
-                                   get_val("NA_COND_LIM", manip_config_path, args),
+            if (!read_fsm_schedule(fsm_schedule_path, vxmin, vxmax, vymin, vymax, na_cond_lim,
                                    fsm_schedule_text, fsm_schedule_rows, schedule_read_error))
             {
                 schedule_read_error = "Invalid FSM schedule " + fsm_schedule_path + ": " + schedule_read_error + "; nothing moved";
@@ -297,11 +304,12 @@ struct RunConfig {
             error = "FRAME_JXL_EFFORT must be 1 or 2";
             return false;
         }
-        NAcondLim = get_val("NA_COND_LIM", manip_config_path, args);
-        // Protocol 4: NA_COND_LIM of the limits about their middle (the scan table's mapping, scan_schedule.cpp).
-        const acquisition_protocol::ScanMap scan_map = acquisition_protocol::scanMap(
-            get_val("VXMIN", manip_config_path, args), get_val("VXMAX", manip_config_path, args),
-            get_val("VYMIN", manip_config_path, args), get_val("VYMAX", manip_config_path, args), NAcondLim);
+        NAcondLim = float(na_cond_lim);
+        // Protocol 4: NA_COND_LIM of the limits about their middle (the scan table's mapping, scan_schedule.cpp). The
+        // centre is the scan table's row 0, which build_scan_frame_commands refuses outside the DAC range; a schedule's
+        // limits are refused outside +/-10 V (parse_fsm_schedule), so their middle lies inside it too.
+        const acquisition_protocol::ScanMap scan_map =
+            acquisition_protocol::scanMap(vxmin, vxmax, vymin, vymax, na_cond_lim);
         tiptilt_factor_x = float(scan_map.factor_x);
         tiptilt_factor_y = float(scan_map.factor_y);
 
@@ -328,20 +336,11 @@ struct RunConfig {
             : static_cast<unsigned int>(strtoul(seed_value.c_str(), NULL, 10));
         const bool commands_built = fsm_schedule
             ? build_fsm_schedule_frame_commands(
-                  fsm_schedule_rows,
-                  get_val("VXMIN", manip_config_path, args),
-                  get_val("VXMAX", manip_config_path, args),
-                  get_val("VYMIN", manip_config_path, args),
-                  get_val("VYMAX", manip_config_path, args),
-                  NAcondLim, frame_commands, schedule_error)
+                  fsm_schedule_rows, vxmin, vxmax, vymin, vymax, na_cond_lim, frame_commands, schedule_error)
             : build_scan_frame_commands(
                   scan_pattern_str, static_cast<int>(MAX_IMAGES), holo_dim,
-                  NbCirclesAnnular,
-                  get_val("VXMIN", manip_config_path, args),
-                  get_val("VXMAX", manip_config_path, args),
-                  get_val("VYMIN", manip_config_path, args),
-                  get_val("VYMAX", manip_config_path, args),
-                  NAcondLim, random_seed, frame_commands, schedule_error, StopRequested);
+                  NbCirclesAnnular, vxmin, vxmax, vymin, vymax, na_cond_lim, random_seed, frame_commands,
+                  schedule_error, StopRequested);
         if (!commands_built)
         {
             error = "Invalid scan schedule: " + schedule_error;

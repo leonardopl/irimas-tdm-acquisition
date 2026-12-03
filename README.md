@@ -473,16 +473,17 @@ Configuration files and `--KEY VALUE` overrides resolve as for the CLI. For exam
 `--CHEMIN_CONFIG dir` remains optional. `--CAMERA_ID` accepts a serial number or
 Aravis device id; without it, exactly one discovered camera is required. Session
 mode never reads stdin for a camera choice. The program configures ROI, format
-and software triggering once, then sends `HELLO protocol=3 camera=... serial=...
+and software triggering once, then sends `HELLO protocol=4 camera=... serial=...
 model=... vendor=... roi=1024,0,0 format=Mono8 exposure_us=...`, or `ERROR message=...` and exits
 nonzero on startup failure. `exposure_us` reads the configured camera's current
 exposure in microseconds with 17 significant digits, as in the EXPOSURE reply;
 if this read fails, HELLO is still sent with `exposure_us=nan`.
 Startup does not clear an acquisition folder or move
 the mirror. Human-readable diagnostics go to stderr; stdout contains only protocol replies.
-The binary embeds `TDM_SESSION_PROTOCOL=3` for detection without launching hardware
-(3 since `FRAME_JXL_EFFORT` and the `DONE` writer fields; 2 since `FRAME_FORMAT`; 1 before: a client that passes
-`FRAME_JXL_EFFORT` refuses a binary that embeds only 2, and one that passes `FRAME_FORMAT` a binary that embeds only 1).
+The binary embeds `TDM_SESSION_PROTOCOL=4` for detection without launching hardware
+(4 since the scan is NA_COND_LIM of the limits about their middle; 3 since `FRAME_JXL_EFFORT` and the `DONE` writer
+fields; 2 since `FRAME_FORMAT`; 1 before: a client that passes `FRAME_JXL_EFFORT` refuses a binary that embeds only 2,
+and one that passes `FRAME_FORMAT` a binary that embeds only 1).
 
 The shared header `include/acquisition_protocol.h` (namespace `acquisition_protocol`)
 defines the acquisition program line protocol.
