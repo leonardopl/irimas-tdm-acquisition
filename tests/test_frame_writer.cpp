@@ -134,10 +134,10 @@ void check_frame_jxl()
     assert(frame_jxl::acquisition_effort_allowed(1) && frame_jxl::acquisition_effort_allowed(2));
     assert(!frame_jxl::acquisition_effort_allowed(0) && !frame_jxl::acquisition_effort_allowed(3) &&
            !frame_jxl::acquisition_effort_allowed(7));
-    // A third of the hardware threads, 2 to 64; 8 when unknown.
-    assert(frame_jxl::acquisition_workers(24) == 8 && frame_jxl::acquisition_workers(0) == 8);
+    // Half the hardware threads, 2 to 64; 8 when unknown.
+    assert(frame_jxl::acquisition_workers(24) == 12 && frame_jxl::acquisition_workers(32) == 16 && frame_jxl::acquisition_workers(0) == 8);
     assert(frame_jxl::acquisition_workers(1) == 2 && frame_jxl::acquisition_workers(3) == 2);
-    assert(frame_jxl::acquisition_workers(100) == 33 && frame_jxl::acquisition_workers(300) == 64);
+    assert(frame_jxl::acquisition_workers(100) == 50 && frame_jxl::acquisition_workers(300) == 64);
     unsigned state = 12345;
     auto random = [&]() { state = state * 1664525u + 1013904223u; return state >> 8; };
     {

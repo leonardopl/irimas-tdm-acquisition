@@ -189,8 +189,8 @@ By default (`FRAME_FORMAT` absent or `jxl`) each hologram is written as `iNNN.jx
 lossless JPEG XL at effort 2 by default or 1 (`FRAME_JXL_EFFORT`), 8 bits for Mono8
 and 16 bits for Mono12/Mono16 (the 16-bit container the PGM frames use). The frame
 loop only copies the pixels out of the camera buffer into a queue and returns the
-buffer to the camera; writer threads (a third of the machine's hardware threads, 2
-to 64: 8 on 24 hardware threads; 8 when the count is unknown) at nice 10 (the loop's
+buffer to the camera; writer threads (half of the machine's hardware threads, 2
+to 64: 12 on 24 hardware threads, 16 on 32; 8 when the count is unknown) at nice 10 (the loop's
 thread keeps the CPU) encode the frames, one codec thread per frame, and write them
 through the run folder's handle. The queue holds
 at most 2 GiB of frame bytes (512 Mono8 frames at 2048 x 2048; a single larger frame

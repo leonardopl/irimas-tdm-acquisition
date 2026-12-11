@@ -32,12 +32,13 @@ const int acquisition_effort = 2;
 // The efforts the acquisition accepts (FRAME_JXL_EFFORT).
 inline bool acquisition_effort_allowed(int effort) { return effort == 1 || effort == 2; }
 
-// The acquisition's frame writer threads: a third of the hardware threads, 2 to 64; 8 when the count is unknown (0).
-// 8 on this 24-thread PC, as before.
+// Use half the hardware threads for frame writers (16 on 32, 12 on 24), clamped to [2, 64]. Use 8 if unknown (0).
+// On manipsuperpc at effort 2, 10 writers encoded 80-90 fps in memory against an 81 fps camera. With 16 writers
+// throughput reached about 134 fps, leaving half the threads for acquisition and the GUI.
 inline std::size_t acquisition_workers(unsigned hardware_threads)
 {
     if (hardware_threads == 0) return 8;
-    return std::min<std::size_t>(std::max<std::size_t>(hardware_threads / 3, 2), 64);
+    return std::min<std::size_t>(std::max<std::size_t>(hardware_threads / 2, 2), 64);
 }
 
 // The header cv::imencode(".pgm") writes; depth is 8 or 16.
