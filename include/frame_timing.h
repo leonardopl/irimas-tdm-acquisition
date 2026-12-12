@@ -20,10 +20,17 @@
 // without the key counts as 1). 1: before a6e7f77 (the overlap latch rule and the trigger-done spacing made good scans
 // suspect); 2: a6e7f77's latch and spacing rules, and B206's dac_* keys (they do not change the verdict of a scan
 // without DAC failures); 3: B429, the interval clock mapping (each frame's own uncertainty from the two latch windows and
-// the drift bounds) and the keys `attempts` and `clock_drift_bounded`. Bump it whenever check_frame_timing's verdict rules
-// change: readers re-check older summaries from frame_timing.csv (recheck_frame_timing). This header is copied
-// byte-identical into the qwlsi-gui repository.
-constexpr int frame_timing_rules_version = 3;
+// the drift bounds) and the keys `attempts` and `clock_drift_bounded`; 4: B425, pipelined overlap: the keys `pipelined`,
+// `trigger_spacing_ms`, `pipeline_fallback_reason`, `trigger_spacing_violations`, `sync_lost_at_image` and the
+// trigger-spacing rule, which only a pipelined scan can fail. Bump it whenever check_frame_timing's verdict rules change:
+// readers re-check summaries below frame_timing_rules_recheck_below from frame_timing.csv (recheck_frame_timing). This
+// header is copied byte-identical into the qwlsi-gui repository.
+constexpr int frame_timing_rules_version = 4;
+// Summaries below it are re-checked by readers. Raise it to the new version whenever a rule changes the verdict of scans
+// an older program could record; rules 4's new rule needs a pipelined scan, which no program before rules 4 ran.
+constexpr int frame_timing_rules_recheck_below = 3;
+// The trigger-spacing rule's allowance for frame_timing.csv's 1 us rounding of the host times.
+constexpr double frame_trigger_spacing_tolerance_ms = 0.002;
 // The drift bounds: the drift is about -20 ppm on the rig on a quiet day (Oct-Nov 2026). The host's steady_clock is
 // steered by the kernel's time sync, and the bounds allow +-110 ppm around it: the response to one time-sync sample
 // wrong by half its 88 ms round trip (-86 ppm was recorded on 26 Nov 2026). An argued band for this PC and camera, not
@@ -50,6 +57,8 @@ struct FrameTiming {
     // Not in the CSV: the first DAC write failed and was repeated; the repeat failed too (the scan stopped here).
     bool dac_retried = false;
     bool dac_failed = false;
+    // Not in the CSV: the frame failed the live sync check (pipelined overlap); the scan stopped here.
+    bool sync_lost = false;
     // The frame's own settle (an FSM schedule, B199: a settle per frame); -1: the run's settle_ms. The CSV's settle
     // column holds the one the frame waited.
     int settle_ms = -1;
@@ -270,19 +279,33 @@ struct FrameTimingSummary {
     FrameClockMapping clock;
     // The largest uncertainty of an arrived frame's exposure start (FrameClockMapping::at); NaN without a valid clock.
     double latch_uncertainty_ms = std::numeric_limits<double>::quiet_NaN();
+    // Pipelined overlap (rules 4): trigger k + 1 was issued while frame k was read out, at least trigger_spacing_ms
+    // (the camera's frame period; NaN when not pipelined) after the previous trigger call returned.
+    // pipeline_fallback_reason: why an overlap scan was not pipelined (empty when it was, or for sequential scans).
+    bool pipelined = false;
+    double trigger_spacing_ms = std::numeric_limits<double>::quiet_NaN();
+    std::string pipeline_fallback_reason;
+    // Triggers that started less than trigger_spacing_ms after the previous call returned.
+    std::size_t trigger_spacing_violations = 0;
+    // The first frame that failed the live sync check (FrameTiming::sync_lost); -1: none.
+    long sync_lost_image = -1;
 };
 
 // Pure apart from filling the two derived row columns. Spacing excess above 0.5 ms warns;
 // good runs on 29 Oct had zero excess. Slack and settle checks allow the frame's own latch uncertainty
 // (FrameClockMapping::at). A row with its own settle_ms (>= 0) is checked against it, any other against settle_ms: a run
-// with one settle gets the same verdict either way.
+// with one settle gets the same verdict either way. A finite positive trigger_spacing_ms with overlap is a pipelined
+// scan: each trigger must start at least that long after the previous call returned (rules 4).
 inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, bool overlap,
                                              int settle_ms, double exposure_us, int margin_us,
                                              const FrameClockMapping& clock = FrameClockMapping(),
-                                             bool scan_complete = true)
+                                             bool scan_complete = true,
+                                             double trigger_spacing_ms = std::numeric_limits<double>::quiet_NaN())
 {
     FrameTimingSummary summary;
     summary.overlap = overlap;
+    summary.pipelined = overlap && std::isfinite(trigger_spacing_ms) && trigger_spacing_ms > 0;
+    summary.trigger_spacing_ms = summary.pipelined ? trigger_spacing_ms : std::numeric_limits<double>::quiet_NaN();
     summary.requested_overlap = overlap;
     summary.settle_ms = settle_ms;
     summary.exposure_us = exposure_us;
@@ -308,6 +331,8 @@ inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, boo
             summary.settle_ms_max = summary.settle_per_frame ? std::max(summary.settle_ms_max, row.settle_ms) : row.settle_ms;
             summary.settle_per_frame = true;
         }
+        if (row.sync_lost && summary.sync_lost_image < 0)
+            summary.sync_lost_image = static_cast<long>(row.image_index);
         if (row.buffer_ms < 0) {
             summary.suspect = true;
             continue;
@@ -330,6 +355,10 @@ inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, boo
                                      (spacing > maximum ? spacing - maximum : 0);
             deviations.push_back(deviation);
             summary.spacing_dev_max_ms = std::max(summary.spacing_dev_max_ms, std::abs(deviation));
+            // Rules 4: a pipelined trigger no sooner than the camera's frame period after the previous call returned.
+            if (summary.pipelined && row.trigger_start_ms - previous->trigger_done_ms <
+                                         trigger_spacing_ms - frame_trigger_spacing_tolerance_ms)
+                ++summary.trigger_spacing_violations;
         }
         previous = &row;
         if (overlap && k + 1 < rows.size() &&
@@ -387,7 +416,8 @@ inline FrameTimingSummary check_frame_timing(std::vector<FrameTiming>& rows, boo
     summary.suspect = summary.suspect || summary.id_gaps || summary.timestamp_errors ||
                       summary.spacing_dev_max_ms > 0.5 || summary.overlap_violations ||
                       summary.negative_slack_frames || summary.unsettled_frames || summary.timestamp_meaning_suspect ||
-                      summary.latch_uncertain || summary.dac_write_failed;
+                      summary.latch_uncertain || summary.dac_write_failed || summary.trigger_spacing_violations ||
+                      summary.sync_lost_image >= 0;
     return summary;
 }
 
@@ -476,7 +506,11 @@ inline std::string frame_timing_summary_json(const FrameTimingSummary& summary)
     else
         text << ",\n  \"settle_ms\": " << summary.settle_ms;
     text << ",\n  \"exposure_us\": " << frame_timing_number(summary.exposure_us)
-         << ",\n  \"margin_us\": " << summary.margin_us << ",\n"
+         << ",\n  \"margin_us\": " << summary.margin_us
+         << ",\n  \"pipelined\": " << (summary.pipelined ? "true" : "false")
+         << ",\n  \"trigger_spacing_ms\": " << frame_timing_number(summary.pipelined ? summary.trigger_spacing_ms : NAN)
+         << ",\n  \"pipeline_fallback_reason\": " << (summary.pipeline_fallback_reason.empty() ? "null" :
+                                                     frame_timing_json_string(summary.pipeline_fallback_reason)) << ",\n"
          << "  \"frames\": " << summary.frames << ",\n  \"id_gaps\": " << summary.id_gaps
          << ",\n  \"spacing_dev_median_ms\": " << frame_timing_number(summary.spacing_dev_median_ms)
          << ",\n  \"spacing_dev_max_ms\": " << frame_timing_number(summary.spacing_dev_max_ms)
@@ -495,11 +529,14 @@ inline std::string frame_timing_summary_json(const FrameTimingSummary& summary)
          << ",\n  \"latch\": \"" << frame_clock_latch_status(summary.clock)
          << "\",\n  \"verdict\": \"" << (summary.suspect ? "suspect" : "ok") << "\",\n"
          << "  \"overlap_violations\": " << summary.overlap_violations
+         << ",\n  \"trigger_spacing_violations\": " << summary.trigger_spacing_violations
          << ",\n  \"negative_slack_frames\": " << summary.negative_slack_frames
          << ",\n  \"unsettled_frames\": " << summary.unsettled_frames
          << ",\n  \"timestamp_errors\": " << summary.timestamp_errors
          << ",\n  \"dac_write_retries\": " << summary.dac_write_retries
          << ",\n  \"dac_write_failed\": " << (summary.dac_write_failed ? "true" : "false")
+         << ",\n  \"sync_lost_at_image\": "
+         << (summary.sync_lost_image >= 0 ? std::to_string(summary.sync_lost_image) : std::string("null"))
          << ",\n  \"clock_offset_ms\": " << frame_timing_number(summary.clock.valid ? summary.clock.offset_ms : NAN)
          << ",\n  \"clock_drift_ppm\": " << frame_timing_number(summary.clock.valid ? summary.clock.drift_ppm : NAN)
          << ",\n  \"clock_drift_bounded\": " << (summary.clock.valid ? (summary.clock.drift_bounded ? "true" : "false") : "null")
@@ -655,11 +692,13 @@ inline bool read_frame_timing_csv(const std::string& path, std::vector<FrameTimi
 // A recorded scan's verdict under the current rules: its frame_timing.csv rows (read_frame_timing_csv; the derived
 // columns are recomputed), the mode, settle (the reader's: -1 when the rows carry their own), exposure and margin of its
 // summary, and the camera/host latch windows it recorded (latch_before / latch_after). The clock is rebuilt as the program builds it for a camera with the latch nodes.
-// The CSV cannot say whether a DAC write failed: the caller keeps the summary's dac_* keys.
+// The CSV cannot say whether a DAC write failed or a frame lost its sync: the caller keeps the summary's dac_* keys and
+// sync_lost_at_image. trigger_spacing_ms: the summary's, for a pipelined scan (rules 4), else NaN.
 inline FrameTimingSummary recheck_frame_timing(std::vector<FrameTiming>& rows, bool overlap, int settle_ms,
                                                double exposure_us, int margin_us, const FrameClockLatch& first,
-                                               const FrameClockLatch& last)
+                                               const FrameClockLatch& last,
+                                               double trigger_spacing_ms = std::numeric_limits<double>::quiet_NaN())
 {
     return check_frame_timing(rows, overlap, settle_ms, exposure_us, margin_us,
-                              frame_clock_mapping(first, last, true));
+                              frame_clock_mapping(first, last, true), true, trigger_spacing_ms);
 }

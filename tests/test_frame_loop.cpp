@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -19,10 +20,15 @@ bool write_fixture(const std::string& path, const std::string& text)
     return out.good();
 }
 
+// The fake camera (B425): a FIFO of accepted frames, popped oldest first, whatever index the loop asks for. A frame's
+// exposure starts when its trigger call returns (after any stall) and it is ready exposure_ms + transfer_ms later; its
+// frame id counts the accepted frames. By default every trigger is accepted and exposure_ms is 0 (the transfer counts
+// from the call's return), which gives the in-order loops the frames, ids and timestamps they always had.
 struct FakeIO {
-    struct Image { std::size_t index; };
+    struct Image { std::size_t index; double start = 0, ready = 0; std::uint64_t id = 0; };
     typedef Image* Buffer;
     std::vector<Image> images;
+    std::deque<Buffer> in_flight;
     std::vector<std::string> events;
     std::vector<std::size_t> written;
     std::set<Buffer> held;
@@ -35,6 +41,17 @@ struct FakeIO {
     double ready = 0;
     int timeout_at = -1, write_failure_at = -1, trigger_failure_at = -1, incomplete_at = -1;
     int dac_failure_at = -1, dac_failures = 0; // The first dac_failures writes of image dac_failure_at fail.
+    // The camera model: a trigger whose exposure would start less than camera_min_spacing_ms (> 0) after the last
+    // accepted one, and trigger drop_at, give no frame (no id, no error). trigger_stall_ms is spent inside call
+    // trigger_stall_at before its exposure starts. A failed trigger call fires nothing unless failed_trigger_fires.
+    double camera_min_spacing_ms = 0, exposure_ms = 0, trigger_stall_ms = 0;
+    int drop_at = -1, trigger_stall_at = -1;
+    bool failed_trigger_fires = false;
+    // A schedule that is not the loop's: sleep_until call number early_sleep (from 0) wakes early_ms early.
+    int early_sleep = -1, sleeps = 0;
+    double early_ms = 0;
+    double last_start = NAN;
+    std::uint64_t next_id = 10;
     int finishes = 0;
     bool finished_ok = false;
 
@@ -47,6 +64,8 @@ struct FakeIO {
     void sleep_until_ms(double deadline) {
         assert(std::isfinite(deadline));
         events.push_back("sleep_until");
+        if (sleeps++ == early_sleep)
+            deadline -= early_ms;
         time = std::max(time, deadline);
     }
     bool command(std::size_t k) {
@@ -59,21 +78,37 @@ struct FakeIO {
     }
     bool trigger(std::size_t k) {
         event("trigger", k);
+        if (static_cast<int>(k) == trigger_stall_at) time += trigger_stall_ms;
         time += 0.28;
-        ready = time + transfer_ms;
-        return static_cast<int>(k) != trigger_failure_at;
+        ready = time + exposure_ms + transfer_ms;
+        const bool fired = static_cast<int>(k) != trigger_failure_at;
+        const bool dropped = static_cast<int>(k) == drop_at ||
+                             (camera_min_spacing_ms > 0 && std::isfinite(last_start) &&
+                              time - last_start < camera_min_spacing_ms);
+        if ((fired || failed_trigger_fires) && !dropped) {
+            images[k].start = last_start = time;
+            images[k].ready = ready;
+            images[k].id = next_id++;
+            in_flight.push_back(&images[k]);
+        }
+        return fired;
     }
     Buffer pop(std::size_t k) {
         event("pop", k);
-        time = std::max(time, ready);
+        if (in_flight.empty()) {   // nothing in flight: the grab timeout
+            time += 5000;
+            return NULL;
+        }
+        Buffer buffer = in_flight.front();
+        in_flight.pop_front();
+        time = std::max(time, buffer->ready);
         if (static_cast<int>(k) == timeout_at) return NULL;
-        Buffer buffer = &images[k];
         assert(held.insert(buffer).second);
         return buffer;
     }
     void describe(Buffer buffer, FrameTiming& row) {
-        row.frame_id = buffer->index + 10;
-        row.camera_timestamp_ns = static_cast<std::uint64_t>((ready - transfer_ms) * 1000000);
+        row.frame_id = buffer->id;
+        row.camera_timestamp_ns = static_cast<std::uint64_t>(buffer->start * 1000000);
     }
     bool complete(Buffer buffer) { return static_cast<int>(buffer->index) != incomplete_at; }
     bool write(std::size_t k, Buffer buffer) {
@@ -109,12 +144,14 @@ std::size_t position(const FakeIO& io, const std::string& event)
     return found - io.events.begin();
 }
 
-FrameLoopOptions options(bool overlap)
+// spacing: the pipelined loop's trigger spacing (NaN: the in-order loops).
+FrameLoopOptions options(bool overlap, double spacing = NAN)
 {
     FrameLoopOptions result;
     result.overlap = overlap;
     result.settle_ms = 5;
     result.exposure_us = 244;
+    result.trigger_spacing_ms = spacing;
     return result;
 }
 
@@ -217,10 +254,10 @@ void check_success(bool overlap, std::size_t count, double transfer = 12, double
 }
 
 // One failed DAC write at image `at`, then a good repeat: the scan completes and the retry is recorded.
-void check_dac_retry(bool overlap, std::size_t at)
+void check_dac_retry(bool overlap, std::size_t at, double spacing = NAN)
 {
     const std::size_t count = 5;
-    const FrameLoopOptions config = options(overlap);
+    const FrameLoopOptions config = options(overlap, spacing);
     FakeIO clean(count);
     std::vector<FrameTiming> clean_rows;
     assert(run_frame_loop(count, config, clean, clean_rows));
@@ -263,7 +300,7 @@ void check_dac_retry(bool overlap, std::size_t at)
 }
 
 // Both DAC writes of image `at` fail: the scan stops there, like a failed trigger, and the timing is suspect.
-void check_dac_failure(bool overlap, std::size_t at)
+void check_dac_failure(bool overlap, std::size_t at, double spacing = NAN)
 {
     const std::size_t count = 5;
     FakeIO io(count);
@@ -279,7 +316,7 @@ void check_dac_failure(bool overlap, std::size_t at)
     const int saved_stderr = dup(2);
     std::FILE* log = log_fd >= 0 ? fdopen(log_fd, "w") : nullptr;
     assert(saved_stderr >= 0 && log && dup2(fileno(log), 2) == 2);
-    const bool completed = run_frame_loop(count, options(overlap), io, rows);
+    const bool completed = run_frame_loop(count, options(overlap, spacing), io, rows);
     std::fflush(stderr);
     assert(dup2(saved_stderr, 2) == 2 && close(saved_stderr) == 0 && std::fclose(log) == 0);
     std::ifstream log_input(log_path.c_str());
@@ -329,7 +366,7 @@ void check_dac_summary()
     assert((summary.dac_retry_images == std::vector<std::size_t>{1}));
 }
 
-void check_failure(bool overlap, int kind)
+void check_failure(bool overlap, int kind, double spacing = NAN)
 {
     FakeIO io(5);
     if (kind == 0) io.timeout_at = 2;
@@ -340,7 +377,7 @@ void check_failure(bool overlap, int kind)
     if (kind == 5) { io.trigger_failure_at = 2; io.write_failure_at = 1; }
     if (kind == 6) io.trigger_failure_at = 0;
     std::vector<FrameTiming> rows;
-    assert(!run_frame_loop(5, options(overlap), io, rows));
+    assert(!run_frame_loop(5, options(overlap, spacing), io, rows));
     assert(io.finishes == 1 && !io.finished_ok && io.held.empty());
     assert(io.saved.size() == rows.size());
     if (kind == 2) {
@@ -367,6 +404,9 @@ void check_failure(bool overlap, int kind)
         const bool written = std::find(io.written.begin(), io.written.end(), k) != io.written.end();
         assert(written == (rows[k].written_ms >= 0));
     }
+    // I6: the frames written are a prefix 0..n-1.
+    for (std::size_t k = 0; k < io.written.size(); ++k)
+        assert(io.written[k] == k);
     assert(position(io, "save_timing") + 1 == position(io, "stop"));
 }
 
@@ -1174,7 +1214,7 @@ void check_timing()
         ",\n  \"clock_drift_bounded\": true,\n  \"latch_uncertainty_ms\": 0.105060,\n";
     assert(json.compare(json.find(",\n", drift_key + 1), after_drift.size(), after_drift) == 0);
     assert(json.find("\"timestamp_meaning_suspect\": false") != std::string::npos);
-    assert(json.find("{\n  \"rules_version\": 3,\n  \"mode\": \"overlap\",\n") == 0 && frame_timing_rules_version == 3);
+    assert(json.find("{\n  \"rules_version\": 4,\n  \"mode\": \"overlap\",\n") == 0 && frame_timing_rules_version == 4);
     // The number of latch commands behind each latch is recorded; a mapping that contradicts the bounds says so.
     FrameTimingSummary retried = summary;
     retried.clock.first.attempts = 3;
@@ -1411,6 +1451,511 @@ void check_repeated_loops(bool overlap)
     }
 }
 
+// B425, rules 4: the trigger-spacing rule (pipelined scans only), the sync-lost key and the new JSON keys.
+// Rows whose trigger k starts `gaps[k]` ms after call k - 1 returned; each call takes 0.3 ms, each exposure starts
+// 0.2 ms into its call, 5.1 ms after its DAC write: settled, no overlap violation, spacing deviation 0.
+std::vector<FrameTiming> spaced_rows(const std::vector<double>& gaps)
+{
+    std::vector<FrameTiming> rows(gaps.size() + 1);
+    double start = 10;
+    for (std::size_t k = 0; k < rows.size(); ++k) {
+        if (k > 0)
+            start = rows[k - 1].trigger_done_ms + gaps[k - 1];
+        rows[k].image_index = k;
+        rows[k].frame_id = 100 + k;
+        rows[k].trigger_start_ms = start;
+        rows[k].trigger_done_ms = start + 0.3;
+        rows[k].camera_timestamp_ns = static_cast<std::uint64_t>(std::llround((start + 0.2) * 1000000));
+        rows[k].dac_done_ms = start - 5.1;
+        rows[k].dac_start_ms = rows[k].dac_done_ms - 1;
+        rows[k].buffer_ms = start + 14;
+        rows[k].written_ms = start + 15;
+    }
+    return rows;
+}
+
+void check_rules_4()
+{
+    static_assert(frame_timing_rules_recheck_below <= frame_timing_rules_version, "re-check bound above the rules");
+    assert(frame_timing_rules_recheck_below == 3 && frame_trigger_spacing_tolerance_ms == 0.002);
+    // (a) The default call: not pipelined, every new key at its empty value, in its place.
+    auto rows = synthetic_rows();
+    FrameTimingSummary summary = check_frame_timing(rows, true, 5, 244, 500);
+    assert(!summary.pipelined && std::isnan(summary.trigger_spacing_ms) && summary.pipeline_fallback_reason.empty());
+    assert(summary.trigger_spacing_violations == 0 && summary.sync_lost_image == -1 && !summary.suspect);
+    std::string json = summary_json(summary);
+    assert(contains(json, "\"margin_us\": 500,\n  \"pipelined\": false,\n  \"trigger_spacing_ms\": null,\n"
+                          "  \"pipeline_fallback_reason\": null,\n  \"frames\": 3,"));
+    assert(contains(json, "\"overlap_violations\": 0,\n  \"trigger_spacing_violations\": 0,\n  \"negative_slack_frames\""));
+    assert(contains(json, "\"dac_write_failed\": false,\n  \"sync_lost_at_image\": null,\n  \"clock_offset_ms\""));
+    assert(contains(json, "\"dac_retry_images\": []\n}"));
+    // (b) Pipelined at the rig's frame period: gaps of exactly the spacing pass; 12.371 ms is a violation; 12.3725 ms
+    // is inside the CSV-rounding tolerance.
+    const double spacing = 12.374;
+    rows = spaced_rows({12.374, 12.374, 12.374});
+    summary = check_frame_timing(rows, true, 5, 244, 500, FrameClockMapping(), true, spacing);
+    assert(summary.pipelined && near(summary.trigger_spacing_ms, spacing) && summary.trigger_spacing_violations == 0);
+    assert(!summary.suspect && near(summary.spacing_dev_max_ms, 0) && summary.overlap_violations == 0);
+    json = summary_json(summary);
+    assert(contains(json, "\"pipelined\": true,\n  \"trigger_spacing_ms\": 12.374000,\n  \"pipeline_fallback_reason\": null,"));
+    assert(contains(json, "\"verdict\": \"ok\""));
+    rows = spaced_rows({12.374, 12.371, 12.374});
+    summary = check_frame_timing(rows, true, 5, 244, 500, FrameClockMapping(), true, spacing);
+    assert(summary.trigger_spacing_violations == 1 && summary.suspect && near(summary.spacing_dev_max_ms, 0));
+    assert(contains(summary_json(summary), "\"trigger_spacing_violations\": 1,") &&
+           contains(summary_json(summary), "\"verdict\": \"suspect\""));
+    rows = spaced_rows({12.374, 12.3725, 12.374});
+    summary = check_frame_timing(rows, true, 5, 244, 500, FrameClockMapping(), true, spacing);
+    assert(summary.trigger_spacing_violations == 0 && !summary.suspect);
+    // (c) Not pipelined (spacing NaN, 0 or negative, or a sequential scan): no rule, whatever the gaps.
+    rows = spaced_rows({7.0, 8.0, 12.371});   // each short of the spacing, none an overlap violation
+    for (double none : {static_cast<double>(NAN), 0.0, -12.374}) {
+        summary = check_frame_timing(rows, true, 5, 244, 500, FrameClockMapping(), true, none);
+        assert(!summary.pipelined && summary.trigger_spacing_violations == 0 && !summary.suspect);
+        assert(contains(summary_json(summary), "\"pipelined\": false,\n  \"trigger_spacing_ms\": null,"));
+    }
+    summary = check_frame_timing(rows, false, 5, 244, 500, FrameClockMapping(), true, spacing);
+    assert(!summary.pipelined && std::isnan(summary.trigger_spacing_ms) && summary.trigger_spacing_violations == 0);
+    assert(!summary.suspect);
+    // A row that did not arrive is not compared (the spacing rule sits with the spacing check, on arrived frames).
+    rows = spaced_rows({12.374, 7.0, 12.374});
+    rows[2].buffer_ms = rows[2].written_ms = -1;
+    summary = check_frame_timing(rows, true, 5, 244, 500, FrameClockMapping(), true, spacing);
+    assert(summary.trigger_spacing_violations == 0 && summary.suspect);
+    // (d) A frame that lost its sync: its index, suspect; only the first one counts.
+    rows = spaced_rows({12.374, 12.374, 12.374});
+    rows[2].sync_lost = true;
+    rows[2].written_ms = rows[3].buffer_ms = rows[3].written_ms = -1;
+    summary = check_frame_timing(rows, true, 5, 244, 500, FrameClockMapping(), false, spacing);
+    assert(summary.sync_lost_image == 2 && summary.suspect && summary.frames == 3);
+    assert(contains(summary_json(summary), "\"dac_write_failed\": false,\n  \"sync_lost_at_image\": 2,\n"));
+    rows[2].written_ms = 30;   // even a complete, written scan: a sync loss alone makes it suspect
+    rows[3].buffer_ms = rows[3].written_ms = 40;
+    rows[3].sync_lost = true;
+    summary = check_frame_timing(rows, true, 5, 244, 500, FrameClockMapping(), true, spacing);
+    assert(summary.sync_lost_image == 2 && summary.suspect && summary.trigger_spacing_violations == 0);
+    // The options wrapper: the spacing and the fallback reason only for overlap.
+    FrameLoopOptions config = options(true, spacing);
+    rows = spaced_rows({12.374, 12.371});
+    summary = check_frame_timing(rows, config);
+    assert(summary.pipelined && summary.trigger_spacing_violations == 1);
+    config = options(true);
+    config.pipeline_fallback_reason = "camera reports no SensorReadoutTime or ResultingFrameRate";
+    summary = check_frame_timing(rows, config);
+    assert(!summary.pipelined && summary.pipeline_fallback_reason == config.pipeline_fallback_reason);
+    assert(contains(summary_json(summary), "\"pipeline_fallback_reason\": \"camera reports no SensorReadoutTime or "
+                                           "ResultingFrameRate\",\n  \"frames\""));
+    config = options(false, spacing);
+    config.pipeline_fallback_reason = "ignored";
+    summary = check_frame_timing(rows, config);
+    assert(!summary.pipelined && summary.pipeline_fallback_reason.empty() && summary.trigger_spacing_violations == 0);
+    // recheck_frame_timing passes the spacing through.
+    const FrameClockMapping clock = fake_clock();
+    rows = spaced_rows({12.374, 12.371});
+    summary = recheck_frame_timing(rows, true, 5, 244, 500, clock.first, clock.last, spacing);
+    assert(summary.pipelined && summary.trigger_spacing_violations == 1);
+    summary = recheck_frame_timing(rows, true, 5, 244, 500, clock.first, clock.last);
+    assert(!summary.pipelined && summary.trigger_spacing_violations == 0);
+}
+
+constexpr double rig_spacing_ms = 12.374;   // the rig camera's frame period at 2048 x 2048 Mono8 (B258)
+
+// The camera frame period and the live sync check, as pure functions.
+void check_trigger_spacing()
+{
+    std::string reason = "stale";
+    // 1 / 80.8146 Hz is 12374.002 us: the rate's own rounding.
+    assert(std::abs(frame_trigger_spacing_ms(12374, 80.8146, reason) - 12.374) < 0.0005 && reason.empty());
+    assert(frame_trigger_spacing_ms(12374, 80.8146, reason) >= frame_pipeline_min_spacing_ms);
+    // Full sensor: the link limit (ResultingFrameRate) is longer than the readout.
+    assert(std::abs(frame_trigger_spacing_ms(12421, 71.053, reason) - 14.074) < 0.0005 && reason.empty());
+    // Smaller ROIs keep the in-order loop.
+    assert(std::isnan(frame_trigger_spacing_ms(6306, 158.579, reason)));
+    assert(reason == "camera frame period 6.306 ms is below 12.000 ms");
+    assert(std::isnan(frame_trigger_spacing_ms(1755, 569.8, reason)));
+    assert(reason == "camera frame period 1.755 ms is below 12.000 ms");
+    assert(near(frame_trigger_spacing_ms(12000, 1e6 / 12000, reason), 12.0) && reason.empty());
+    for (const auto& nodes : {std::make_pair(static_cast<double>(NAN), 80.8146), std::make_pair(12374.0, 0.0),
+                              std::make_pair(-12374.0, 80.8146), std::make_pair(12374.0, -80.8146),
+                              std::make_pair(0.0, 80.8146), std::make_pair(12374.0, static_cast<double>(NAN)),
+                              std::make_pair(static_cast<double>(INFINITY), 80.8146)}) {
+        assert(std::isnan(frame_trigger_spacing_ms(nodes.first, nodes.second, reason)));
+        assert(reason == "camera reports no SensorReadoutTime or ResultingFrameRate");
+    }
+    assert(std::isnan(frame_trigger_spacing_ms(2e6, 0.4, reason)));
+    assert(reason == "camera frame period 2500.000 ms is above 1000 ms");
+    assert(near(frame_trigger_spacing_ms(1e6, 1.0, reason), 1000) && reason.empty());
+
+    // frame_sync_error: previous exposure at 0.2 ms; the row's call [12.674, 12.974] ms: interval [12.374, 12.974].
+    FrameTiming previous, row;
+    previous.frame_id = 41;
+    previous.trigger_start_ms = 0;
+    previous.trigger_done_ms = 0.3;
+    previous.camera_timestamp_ns = 200000;
+    row.frame_id = 42;
+    row.trigger_start_ms = 12.674;
+    row.trigger_done_ms = 12.974;
+    auto at = [&](double spacing_ms) {
+        row.camera_timestamp_ns = previous.camera_timestamp_ns + static_cast<std::uint64_t>(std::llround(spacing_ms * 1e6));
+        return frame_sync_error(previous, row);
+    };
+    for (double inside : {12.6, 12.374, 12.974, 12.374 - 1.9, 12.974 + 1.9})
+        assert(at(inside).empty());
+    assert(at(12.374 - 2.1) == "camera spacing 10.274 ms outside the trigger interval [12.374, 12.974] ms");
+    assert(at(12.974 + 2.1) == "camera spacing 15.074 ms outside the trigger interval [12.374, 12.974] ms");
+    at(12.6);
+    row.frame_id = 41;
+    assert(frame_sync_error(previous, row) == "camera frame id 41 after 41");
+    row.frame_id = 43;
+    assert(frame_sync_error(previous, row) == "camera frame id 43 after 41");
+    row.frame_id = 40;
+    assert(frame_sync_error(previous, row) == "camera frame id 40 after 41");
+    row.frame_id = 42;
+    assert(frame_sync_error(previous, row).empty());
+
+    // A1, the hole: plan check table, 0.2 ms row. Call 11 stalled 12.566 ms before its exposure started (12.689 ms
+    // call); trigger 12 (call 12.689 + 12.374 after its start, 0.341 ms) was dropped, so the frame popped as 12 is
+    // trigger 13's, started 0.271 ms into a call 12.374 ms after call 12 returned (the spacing rule alone).
+    FrameTiming eleven, twelve, thirteen;
+    eleven.frame_id = 111;
+    eleven.trigger_start_ms = 0;
+    eleven.trigger_done_ms = 12.689;
+    eleven.camera_timestamp_ns = 12566000;
+    twelve.frame_id = 112;   // a drop leaves no id gap
+    twelve.trigger_start_ms = eleven.trigger_done_ms + rig_spacing_ms;
+    twelve.trigger_done_ms = twelve.trigger_start_ms + 0.341;
+    thirteen.trigger_start_ms = twelve.trigger_done_ms + rig_spacing_ms;
+    thirteen.trigger_done_ms = thirteen.trigger_start_ms + 0.391;
+    twelve.camera_timestamp_ns = static_cast<std::uint64_t>(std::llround((thirteen.trigger_start_ms + 0.271) * 1e6));
+    // The window [10.374, 27.404] ms holds the shifted frame (25.483 ms): without `next` the check passes it ...
+    assert(frame_sync_error(eleven, twelve).empty());
+    assert(std::abs(camera_delta_ms(twelve.camera_timestamp_ns, eleven.camera_timestamp_ns) - 25.483) < 0.0005);
+    // ... with the row of call 13, made 12.374 ms after call 12 returned, it is refused as ambiguous.
+    assert(frame_sync_error(eleven, twelve, &thirteen) ==
+           "the previous trigger call took 12.689 ms: this frame cannot be told from the next one");
+    // The schedule guard would have started call 13 at least 12.689 + 4.5 ms after call 12 returned: no ambiguity,
+    // and the frame of trigger 13 is then outside the window.
+    thirteen.trigger_start_ms = twelve.trigger_done_ms + 12.689 + 2 * frame_sync_tolerance_ms + frame_sync_guard_ms;
+    assert(frame_sync_error(eleven, twelve, &thirteen).empty());   // its timestamp is still the old one
+    twelve.camera_timestamp_ns = static_cast<std::uint64_t>(std::llround((thirteen.trigger_start_ms + 0.271) * 1e6));
+    assert(contains(frame_sync_error(eleven, twelve, &thirteen), "outside the trigger interval [12.374, 25.404] ms"));
+    thirteen.trigger_start_ms -= 0.501;   // 3.999 ms of distance: ambiguous
+    assert(contains(frame_sync_error(eleven, twelve, &thirteen), "cannot be told from the next one"));
+    // The id test comes first.
+    twelve.frame_id = 113;
+    assert(frame_sync_error(eleven, twelve, &thirteen) == "camera frame id 113 after 111");
+
+    assert(frame_sync_message(12, "why") == "frame i012 arrived out of step with its trigger (why): a trigger was "
+                                            "dropped or a frame was lost; frames from i012 on were not saved");
+    assert(frame_sync_message(1234, "x").find("frame i1234 arrived") == 0);
+    std::vector<FrameTiming> recorded(3);
+    recorded[1].trigger_start_ms = 20;
+    assert(frame_sync_next(recorded, 0) == &recorded[1] && frame_sync_next(recorded, 1) == NULL);
+    assert(frame_sync_next(recorded, 2) == NULL && frame_sync_next(recorded, 5) == NULL);
+}
+
+// I1 (spacing, settle), I9 (the schedule guard) and I5 (no DAC write during an exposure) on the rows of the first
+// `called` trigger calls of a pipelined loop.
+void check_pipelined_schedule(const std::vector<FrameTiming>& rows, const FrameLoopOptions& config, std::size_t called)
+{
+    assert(2 * frame_sync_tolerance_ms + frame_sync_guard_ms == 4.5);
+    for (std::size_t k = 0; k < called; ++k) {
+        assert(rows[k].trigger_start_ms >= rows[k].dac_done_ms + config.settle_ms - 1e-9);
+        if (k > 0)
+            assert(rows[k].trigger_start_ms >= rows[k - 1].trigger_done_ms + config.trigger_spacing_ms - 1e-9);
+        if (k > 1)
+            assert(rows[k].trigger_start_ms >= rows[k - 1].trigger_done_ms +
+                                               (rows[k - 2].trigger_done_ms - rows[k - 2].trigger_start_ms) + 4.5 - 1e-9);
+        if (k + 1 < rows.size())
+            assert(rows[k + 1].dac_start_ms >=
+                   rows[k].trigger_done_ms + (config.exposure_us + config.margin_us) / 1000 - 1e-9);
+    }
+}
+
+// The pipelined loop's events: dac0; per frame k sleep, trigger k, sleep (exposure + margin), DAC k + 1, then frame 0
+// in iteration 0 and frame k - 1 from iteration 2 on; the last frame after the loop.
+std::vector<std::string> pipelined_events(std::size_t count)
+{
+    std::vector<std::string> expected;
+    auto take = [&expected](std::size_t j) {
+        const std::string n = std::to_string(j);
+        const std::string steps[] = {"pop" + n, "write" + n, "progress" + n, "push" + n};
+        expected.insert(expected.end(), steps, steps + 4);
+    };
+    if (count)
+        expected.push_back("dac0");
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::string steps[] = {"sleep_until", "trigger" + std::to_string(k), "sleep_until"};
+        expected.insert(expected.end(), steps, steps + 3);
+        if (k + 1 < count)
+            expected.push_back("dac" + std::to_string(k + 1));
+        if (k == 0)
+            take(0);
+        else if (k >= 2)
+            take(k - 1);
+    }
+    if (count >= 2)
+        take(count - 1);
+    expected.push_back("save_timing");
+    expected.push_back("stop");
+    return expected;
+}
+
+void check_pipelined_success(std::size_t count)
+{
+    FakeIO io(count);
+    std::vector<FrameTiming> rows;
+    const FrameLoopOptions config = options(true, rig_spacing_ms);
+    assert(run_frame_loop(count, config, io, rows));
+    assert(io.saved_options.overlap && near(io.saved_options.trigger_spacing_ms, rig_spacing_ms));
+    assert(io.saved_options.pipeline_fallback_reason.empty());
+    assert(io.finishes == 1 && io.finished_ok && io.held.empty() && io.in_flight.empty());
+    assert(io.saved.size() == count && io.written.size() == count && rows.size() == count);
+    for (std::size_t k = 0; k < count; ++k) {
+        assert(io.written[k] == k && io.pushes[k] == 1 && !rows[k].sync_lost);
+        assert(rows[k].written_ms >= rows[k].buffer_ms && rows[k].frame_id == 10 + k);
+    }
+    check_pipelined_schedule(rows, config, count);
+    if (count > 1)
+        assert(position(io, "pop0") < position(io, "trigger1"));   // I2, the anchor
+    for (std::size_t k = 2; k < count; ++k)   // one behind: frame k - 1 is popped after trigger k and DAC k + 1
+        assert(position(io, "trigger" + std::to_string(k)) < position(io, "pop" + std::to_string(k - 1)));
+    for (std::size_t k = 2; k + 1 < count; ++k)
+        assert(position(io, "dac" + std::to_string(k + 1)) < position(io, "pop" + std::to_string(k - 1)));
+    assert(io.events == pipelined_events(count));
+    if (count == 5) {
+        const std::vector<std::string> head = {"dac0", "sleep_until", "trigger0", "sleep_until", "dac1", "pop0",
+            "write0", "progress0", "push0", "sleep_until", "trigger1", "sleep_until", "dac2", "sleep_until", "trigger2",
+            "sleep_until", "dac3", "pop1", "write1"};
+        assert(std::equal(head.begin(), head.end(), io.events.begin()));
+        const std::vector<std::string> tail = {"pop4", "write4", "progress4", "push4", "save_timing", "stop"};
+        assert(std::equal(tail.begin(), tail.end(), io.events.end() - tail.size()));
+    }
+    const FrameTimingSummary summary = check_frame_timing(rows, io.saved_options, fake_clock());
+    assert(!summary.suspect && summary.frames == count && summary.pipelined);
+    assert(near(summary.trigger_spacing_ms, rig_spacing_ms) && summary.trigger_spacing_violations == 0);
+    assert(summary.sync_lost_image == -1 && summary.overlap_violations == 0 && summary.unsettled_frames == 0);
+    const std::string json = summary_json(summary);
+    assert(contains(json, "\"pipelined\": true,\n  \"trigger_spacing_ms\": 12.374000,\n  \"pipeline_fallback_reason\": null,"));
+    assert(contains(json, "\"trigger_spacing_violations\": 0,") && contains(json, "\"sync_lost_at_image\": null,"));
+}
+
+// The steady period (trigger start to trigger start, from frame 2 on) of a loop on the fake camera with the exposure
+// counted before the 12 ms transfer, settle 5 ms.
+double steady_period_ms(double exposure_us, double spacing)
+{
+    const std::size_t count = 9;
+    FakeIO io(count);
+    io.transfer_ms = 12;
+    io.exposure_ms = exposure_us / 1000;
+    FrameLoopOptions config = options(true, spacing);
+    config.exposure_us = exposure_us;
+    std::vector<FrameTiming> rows;
+    assert(run_frame_loop(count, config, io, rows) && io.written.size() == count);
+    const double period = rows[count - 1].trigger_start_ms - rows[count - 2].trigger_start_ms;
+    for (std::size_t k = 3; k < count; ++k)
+        assert(std::abs(rows[k].trigger_start_ms - rows[k - 1].trigger_start_ms - period) < 1e-6);
+    if (std::isfinite(spacing))
+        check_pipelined_schedule(rows, config, count);
+    return period;
+}
+
+void check_pipelined_period()
+{
+    // Camera-limited: the spacing after the 0.28 ms call.
+    assert(near(steady_period_ms(244, rig_spacing_ms), rig_spacing_ms + 0.28));
+    // Chain-limited: exposure + margin + DAC + settle + call; the in-order loop waits the exposure and the transfer.
+    const double pipelined = steady_period_ms(11750, rig_spacing_ms);
+    const double in_order = steady_period_ms(11750, NAN);
+    assert(near(pipelined, 11.75 + 0.5 + 1.18 + 5 + 0.28) && near(in_order, 11.75 + 12 + 0.28));
+    assert(pipelined + 5 <= in_order);
+}
+
+// The camera drops trigger 2 (12.654 ms after trigger 1, below its 13.5 ms): the frame popped as 2 is trigger 3's,
+// caught by the sync check before it is written. A drop of the last trigger leaves the final pop to time out.
+void check_pipelined_drop()
+{
+    FakeIO io(5);
+    io.camera_min_spacing_ms = 13.5;
+    std::vector<FrameTiming> rows;
+    assert(!run_frame_loop(5, options(true, rig_spacing_ms), io, rows));
+    assert(near(io.images[1].start - io.images[0].start, 13.68) && io.images[1].id == 11);   // after the anchor's pop
+    assert(near(rows[2].trigger_done_ms - rows[1].trigger_done_ms, 12.654) && io.images[2].id == 0);   // dropped
+    assert(io.images[3].id == 12);   // no id gap
+    assert(io.finishes == 1 && !io.finished_ok && io.held.empty());
+    assert((io.written == std::vector<std::size_t>{0, 1}));
+    assert(!rows[0].sync_lost && !rows[1].sync_lost && rows[2].sync_lost);
+    assert(rows[2].buffer_ms >= 0 && rows[2].written_ms == -1 && rows[2].frame_id == 12);
+    for (const char* event : {"write2", "write3", "write4", "trigger4"})
+        assert(std::find(io.events.begin(), io.events.end(), event) == io.events.end());
+    assert(io.pushes[3] == 1 && io.pushes[2] == 0 && io.pushes[4] == 0);   // trigger 3's frame went back unwritten
+    const FrameTimingSummary summary = check_frame_timing(rows, io.saved_options, fake_clock(), false);
+    assert(summary.suspect && summary.sync_lost_image == 2 && summary.trigger_spacing_violations == 0);
+    assert(contains(summary_json(summary), "\"sync_lost_at_image\": 2,"));
+    // What the program reports (AcquisitionFrameIO::finish).
+    assert(frame_sync_message(2, frame_sync_error(rows[1], rows[2], frame_sync_next(rows, 2))) ==
+           "frame i002 arrived out of step with its trigger (camera spacing 25.308 ms outside the trigger interval "
+           "[12.374, 12.934] ms): a trigger was dropped or a frame was lost; frames from i002 on were not saved");
+
+    for (std::size_t count : {1, 2, 5}) {
+        FakeIO last(count);
+        last.drop_at = static_cast<int>(count - 1);
+        assert(!run_frame_loop(count, options(true, rig_spacing_ms), last, rows));
+        assert(last.finishes == 1 && !last.finished_ok && last.held.empty() && rows.size() == count);
+        assert(last.written.size() == count - 1 && rows[count - 1].buffer_ms < 0 && !rows[count - 1].sync_lost);
+        for (std::size_t k = 0; k + 1 < count; ++k)
+            assert(last.written[k] == k);
+        assert(near(last.time - rows[count - 1].trigger_done_ms, 0.744 + 5000) ||
+               last.time - rows[count - 1].trigger_done_ms > 5000);   // the grab timeout
+    }
+}
+
+// A1: call 2 stalls 12.6 ms before the camera runs its trigger (a 12.88 ms call). The schedule guard starts trigger 4
+// at least call 2 + 4.5 ms after call 3 returned, so when the camera drops trigger 3 the frame popped as 3 (trigger
+// 4's) is outside frame 3's window; without the guard it would be inside and written as i003.
+void check_pipelined_stalled_drop()
+{
+    FakeIO io(6);
+    io.trigger_stall_at = 2;
+    io.trigger_stall_ms = 12.6;
+    io.drop_at = 3;
+    const FrameLoopOptions config = options(true, rig_spacing_ms);
+    std::vector<FrameTiming> rows;
+    assert(!run_frame_loop(6, config, io, rows));
+    const double call2 = rows[2].trigger_done_ms - rows[2].trigger_start_ms;
+    assert(near(call2, 12.88));
+    assert(rows[4].trigger_start_ms - rows[3].trigger_done_ms >= call2 + 4.5 - 1e-9);
+    assert(io.finishes == 1 && !io.finished_ok && io.held.empty());
+    assert((io.written == std::vector<std::size_t>{0, 1, 2}));
+    assert(rows[3].sync_lost && rows[3].written_ms == -1 && rows[3].frame_id == 13);
+    for (const char* event : {"write3", "write4", "write5", "trigger5"})
+        assert(std::find(io.events.begin(), io.events.end(), event) == io.events.end());
+    check_pipelined_schedule(rows, config, 5);
+    assert(contains(frame_sync_error(rows[2], rows[3], frame_sync_next(rows, 3)), "outside the trigger interval"));
+    const FrameTimingSummary summary = check_frame_timing(rows, io.saved_options, fake_clock(), false);
+    assert(summary.suspect && summary.sync_lost_image == 3 && summary.trigger_spacing_violations == 0);
+}
+
+// The assertion behind the guard: with the guard defeated (the sleep before trigger 4 wakes at the spacing alone) the
+// frame of trigger 4 fits frame 3's window, and only the ambiguity test, given the row of call 4, refuses it. Also
+// when call 4 reports a failure but fires: the drain then takes frame 3 with that call's row too (calls made count,
+// not calls that succeeded). Without it the FakeIO's write would see trigger 4's frame written as i003.
+void check_pipelined_ambiguous()
+{
+    for (bool failed_call : {false, true}) {
+        FakeIO io(6);
+        io.trigger_stall_at = 2;
+        io.trigger_stall_ms = 12.6;
+        io.drop_at = 3;
+        io.early_sleep = 8;   // two sleeps per iteration: the one before trigger 4
+        io.early_ms = 12.88 + 4.5 - rig_spacing_ms;
+        if (failed_call) {
+            io.trigger_failure_at = 4;
+            io.failed_trigger_fires = true;
+        }
+        std::vector<FrameTiming> rows;
+        assert(!run_frame_loop(6, options(true, rig_spacing_ms), io, rows));
+        assert(near(rows[4].trigger_start_ms - rows[3].trigger_done_ms, rig_spacing_ms));   // no guard
+        assert(io.images[4].id == 13);   // trigger 4's frame came, as the 4th
+        assert(frame_sync_error(rows[2], rows[3]).empty());   // the window alone would take it
+        assert(frame_sync_error(rows[2], rows[3], &rows[4]) ==
+               "the previous trigger call took 12.880 ms: this frame cannot be told from the next one");
+        assert(io.finishes == 1 && !io.finished_ok && io.held.empty());
+        assert((io.written == std::vector<std::size_t>{0, 1, 2}) && rows[3].sync_lost && rows[3].written_ms == -1);
+        assert(frame_sync_next(rows, 3) == &rows[4]);   // what AcquisitionFrameIO::finish reports with
+        const FrameTimingSummary summary = check_frame_timing(rows, io.saved_options, fake_clock(), false);
+        assert(summary.suspect && summary.sync_lost_image == 3);
+    }
+}
+
+// The same stall without a drop: the guard only stretches trigger 4; the scan completes and its timing is ok.
+void check_pipelined_stall_only()
+{
+    FakeIO io(6);
+    io.trigger_stall_at = 2;
+    io.trigger_stall_ms = 12.6;
+    const FrameLoopOptions config = options(true, rig_spacing_ms);
+    std::vector<FrameTiming> rows;
+    assert(run_frame_loop(6, config, io, rows));
+    assert(io.finishes == 1 && io.finished_ok && io.held.empty() && io.in_flight.empty());
+    assert((io.written == std::vector<std::size_t>{0, 1, 2, 3, 4, 5}));
+    check_pipelined_schedule(rows, config, 6);
+    assert(rows[4].trigger_start_ms - rows[3].trigger_done_ms >= 12.88 + 4.5 - 1e-9);   // stretched by the guard
+    assert(near(rows[5].trigger_start_ms - rows[4].trigger_done_ms, rig_spacing_ms));   // and only that trigger
+    const FrameTimingSummary summary = check_frame_timing(rows, io.saved_options, fake_clock());
+    assert(!summary.suspect && summary.frames == 6 && summary.trigger_spacing_violations == 0);
+    assert(summary.sync_lost_image == -1 && near(summary.spacing_dev_max_ms, 0));
+}
+
+// A stop after trigger 1: the frames in flight (0 and 1) are checked and saved, no trigger 2; the IO runs again.
+void check_pipelined_stop()
+{
+    FakeIO io(5);
+    FrameLoopOptions config = options(true, rig_spacing_ms);
+    bool delivered = false;
+    config.stop_requested = [&]() {
+        if (!delivered && std::find(io.events.begin(), io.events.end(), "trigger1") != io.events.end()) {
+            delivered = true;
+            return true;   // latched until finish
+        }
+        return false;
+    };
+    std::vector<FrameTiming> rows;
+    assert(!run_frame_loop(5, config, io, rows));
+    assert(io.finishes == 1 && !io.finished_ok && io.held.empty() && io.in_flight.empty());
+    assert((io.written == std::vector<std::size_t>{0, 1}));
+    assert(io.pushes[0] == 1 && io.pushes[1] == 1 && io.pushes[2] == 0 && rows.size() == 2);
+    assert(std::find(io.events.begin(), io.events.end(), "trigger2") == io.events.end());
+    assert(std::find(io.events.begin(), io.events.end(), "dac2") == io.events.end());
+    assert(position(io, "push1") < position(io, "save_timing"));
+    io.events.clear(); io.written.clear(); io.pushes.assign(5, 0); io.time = io.ready = 0;
+    assert(run_frame_loop(5, config, io, rows));   // the stop latch is the loop's own
+    assert(io.finishes == 2 && io.held.empty() && io.written.size() == 5 && rows.size() == 5);
+    FakeIO idle(5);
+    config.stop_requested = []() { return true; };
+    assert(!run_frame_loop(5, config, idle, rows));
+    assert(rows.empty() && idle.held.empty() && idle.finishes == 1);
+    assert((idle.events == std::vector<std::string>{"save_timing", "stop"}));
+}
+
+// I8: a spacing does not pipeline a sequential run, an FSM schedule or an invalid exposure (their loops are unchanged,
+// the saved spacing NaN); overlap without a spacing runs the in-order loop and records why.
+void check_pipelined_fallbacks()
+{
+    const std::size_t count = 4;
+    FakeIO sequential(count);
+    std::vector<FrameTiming> rows;
+    assert(run_frame_loop(count, options(false), sequential, rows));
+    FakeIO in_order(count);
+    assert(run_frame_loop(count, options(true), in_order, rows));
+    for (int kind = 0; kind < 3; ++kind) {
+        FrameLoopOptions config = options(kind != 0, rig_spacing_ms);
+        config.pipeline_fallback_reason = "stale";
+        if (kind == 1)
+            config.frame_settle_ms.assign(count, 5);
+        if (kind == 2)
+            config.exposure_us = 0;
+        FakeIO io(count);
+        assert(run_frame_loop(count, config, io, rows));
+        assert(io.events == sequential.events && !io.saved_options.overlap);
+        assert(std::isnan(io.saved_options.trigger_spacing_ms) && io.saved_options.pipeline_fallback_reason.empty());
+        const FrameTimingSummary summary = check_frame_timing(rows, io.saved_options, fake_clock());
+        assert(!summary.pipelined && !summary.suspect);
+        assert(contains(summary_json(summary), "\"pipelined\": false,\n  \"trigger_spacing_ms\": null,\n"
+                                               "  \"pipeline_fallback_reason\": null,"));
+    }
+    FrameLoopOptions config = options(true);
+    config.pipeline_fallback_reason = "camera reports no SensorReadoutTime or ResultingFrameRate";
+    FakeIO io(count);
+    assert(run_frame_loop(count, config, io, rows));
+    assert(io.events == in_order.events && io.saved_options.overlap);
+    assert(io.saved_options.pipeline_fallback_reason == config.pipeline_fallback_reason);
+    const FrameTimingSummary summary = check_frame_timing(rows, io.saved_options, fake_clock());
+    assert(!summary.pipelined && !summary.suspect);
+    assert(contains(summary_json(summary), "\"pipeline_fallback_reason\": \"camera reports no SensorReadoutTime or "
+                                           "ResultingFrameRate\","));
+}
+
 } // namespace
 
 int main()
@@ -1439,6 +1984,24 @@ int main()
     }
     check_dac_summary();
     check_timing();
+    check_rules_4();
+    // B425: the pipelined overlap loop.
+    check_trigger_spacing();
+    for (std::size_t count : {0, 1, 2, 5})
+        check_pipelined_success(count);
+    check_pipelined_period();
+    check_pipelined_drop();
+    check_pipelined_stalled_drop();
+    check_pipelined_stall_only();
+    check_pipelined_ambiguous();
+    for (int kind = 0; kind < 7; ++kind)
+        check_failure(true, kind, rig_spacing_ms);
+    for (std::size_t at : {0, 2, 4}) {
+        check_dac_retry(true, at, rig_spacing_ms);
+        check_dac_failure(true, at, rig_spacing_ms);
+    }
+    check_pipelined_stop();
+    check_pipelined_fallbacks();
     for (bool overlap : {false, true})
         check_schedule_settle(overlap);
     check_schedule_refused();

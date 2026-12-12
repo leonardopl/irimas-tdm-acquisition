@@ -121,7 +121,7 @@ Acquisition parameters in `acquisition.conf` (or legacy `config_manip.txt`):
 | VXMIN/VXMAX/VYMIN/VYMAX | Pupil edge, mirror X voltage (VXMIN low side, VXMAX high side) and Y voltage (VYMIN low side, VYMAX high side) |
 | NA_COND_LIM | Fraction of VXMIN..VYMAX scanned about their middle, in (0, 1] |
 | FSM_SETTLE_MS | Delay between a DAC command and its software-triggered exposure. If omitted, the generated schedule uses 5 ms when every consecutive command step is at most 0.75 V and 95 % of them at most 0.5 V, 10 ms up to 1.0 V, otherwise 100 ms. |
-| FSM_OVERLAP | 0 (default): sequential acquisition; 1: overlap the next mirror move and previous image write with the current frame transfer. Other values are errors. |
+| FSM_OVERLAP | 0 (default): sequential acquisition; 1: overlap the next mirror move and previous image write with the current frame transfer, pipelined (the next trigger during the current frame's readout) when the camera reports a frame period from 12 ms to 1 s, else in order (below). Other values are errors. |
 | FSM_OVERLAP_MARGIN_US | Exposure guard added before the next mirror move, in microseconds (default 500; integer range 0-100000). |
 | FRAME_FORMAT | `jxl` (default, also when absent): the frames are written as lossless JPEG XL, `iNNN.jxl` (see "Frame files"). `pgm`: uncompressed `iNNN.pgm`, written inside the frame loop as before. Other values are errors, refused before the folder is cleared; so is the key given without a value (`--FRAME_FORMAT ""`, a config line with the key alone): only an absent key means the default. |
 | FRAME_JXL_EFFORT | JPEG XL effort of the `jxl` frames, both lossless: `2` (default, also when absent) smaller files, `1` faster encoding and larger files. Any other value, the key given without a value included, is the error `FRAME_JXL_EFFORT must be 1 or 2`, refused before the folder is cleared; it is checked with `FRAME_FORMAT pgm` too, where it is unused. |
@@ -174,14 +174,75 @@ An explicit `FSM_SETTLE_MS` always overrides this selection.
 
 With `FSM_OVERLAP=0` (or unset), each frame keeps the sequential order: DAC A+B,
 relative settle sleep, trigger, pop, write, return buffer. With `FSM_OVERLAP=1`,
-command 0 starts the first settle before the loop. Each iteration waits until its
-DAC command has settled, triggers frame k, waits until trigger return plus exposure
-plus margin, commands k+1 (if any), writes and returns the held buffer for k-1
-(if any), then pops and holds frame k. The last frame is written and returned after
-the loop. Thus mirror movement, settling and disk writes can overlap the USB
-transfer. The next trigger still waits for the current frame to arrive. The loop
-itself runs on one thread and the pixel data are unchanged; with JPEG XL frames
-(the default) "write" means copying the frame into the writer's queue (next section).
+command 0 starts the first settle before the loop, and the loop runs in one of two
+orders.
+
+**Pipelined** (since B425, December 2026), when the camera's frame period, read
+once per run before the stream starts, is from 12 ms to 1 s: the period is
+`max(SensorReadoutTime, 1 / ResultingFrameRate)` (both read, never written; 12.374
+ms at 2048 x 2048 Mono8 on the rig's acA2440-75um, 14.07 ms at the full sensor).
+Trigger k + 1 then goes out while frame k is still read out. The camera starts no
+exposure sooner than its frame period after the previous one, and drops a trigger
+that would need it with no frame, no frame-id gap and no error. So each trigger
+waits at least the frame period after the previous trigger call **returned**: the
+camera ran trigger k no later than its call returned and runs trigger k + 1 no
+sooner than its call starts. The camera's spacing is then `period + post + pre`
+(`post`: the previous call's return after its exposure started, `pre`: this
+exposure's start after its call started; at least 0.27 ms on the rig), whatever a
+USB stall does inside either call. An iteration waits until its DAC command has
+settled and until the frame period has passed since the previous trigger returned,
+triggers frame k, waits until trigger return plus exposure plus margin, commands
+k+1 (if any), then pops, checks, writes and returns frame k-1. Frame 0 is the
+anchor: it is popped before trigger 1, when only trigger 0 is out. A frame costs
+`max(period + call, exposure + margin + DAC + settle + call)`: at 2048 x 2048
+Mono8 and settle 5 ms about 13.1 ms at bright colours and 19.4 ms at an 11.75 ms
+exposure (in order: 13.4 and 24.9 ms). `ResultingFrameRate` at exposures longer
+than 0.234 ms has never been recorded, and safety does not depend on it: the start
+spacing is at least `SensorReadoutTime` plus `post + pre`, and exposure k + 1
+starts after its DAC write and settle, which follow trigger k's return plus the
+exposure and margin, so after exposure k ended. A wrong value can only make the
+loop slower.
+
+Each frame j >= 1 is checked before it is written (`frame_sync_error`). Frame j
+is popped after trigger j + 1 went out, so the oldest frame in flight is the frame
+of trigger j or, if the camera dropped trigger j, of trigger j + 1. Against frame
+j - 1 (already checked) its camera frame id must be the next one, and its camera
+spacing must lie in the trigger-call interval of the timing rules (`[trigger_start[j]
+- trigger_done[j-1], trigger_done[j] - trigger_start[j-1]]`) widened by 2 ms. A
+call that stalls before the camera runs its trigger widens the next frame's
+interval by that stall (on the rig a call once took 12.7 ms, 12.6 ms of it before
+the exposure started), so the loop keeps a **schedule guard**: trigger k starts at
+least `call[k-2] + 2 x 2 ms + 0.5 ms` after call k-1 returned (`trigger_start[k] >=
+trigger_done[k-1] + call[k-2] + 4.5 ms`; it only delays a trigger after its DAC
+write and settle; on the scans recorded up to December 2026 it would have
+stretched 116 of 97,041 triggers). The frame of
+trigger j + 1 then lies at least 2.5 ms beyond frame j's widened interval, whatever
+any call did: a dropped trigger always fails the check. The check also refuses a
+frame when the next trigger call started less than `2 x 2 ms` plus the previous
+call's duration after this one returned (the two candidates could not be told
+apart); the guard keeps that from happening, the check keeps it true if the
+schedule ever changes. A failed check stops the scan: frames 0..j-1 are on disk,
+frame j and anything after it are not written, and the run fails with `frame
+iNNN arrived out of step with its trigger (<reason>): a trigger was dropped or a
+frame was lost; frames from iNNN on were not saved` (stderr and the run's error).
+A frame that never arrives makes a later pop time out (5 s): a scan with fewer
+frames than triggers never ends as a success.
+
+**In order** otherwise (a frame period below 12 ms, e.g. 6.3 ms at 1024 x 1024, or
+a camera without the two nodes, as the Aravis Fake camera): each iteration waits
+until its DAC command has settled, triggers frame k, waits until trigger return
+plus exposure plus margin, commands k+1 (if any), writes and returns the held
+buffer for k-1 (if any), then pops and holds frame k. The last frame is written and
+returned after the loop. The next trigger waits for the current frame to arrive,
+so this order cannot overtrigger. The startup line `Frame loop pipelined=1
+trigger_spacing_ms=12.374 sensor_readout_us=12374 resulting_frame_rate_hz=80.8146`
+or `Frame loop pipelined=0 (<reason>) sensor_readout_us=na
+resulting_frame_rate_hz=na` says which order an overlap run takes.
+
+In both orders mirror movement, settling and disk writes overlap the USB transfer.
+The loop itself runs on one thread and the pixel data are unchanged; with JPEG XL
+frames (the default) "write" means copying the frame into the writer's queue (next
+section). An FSM schedule (below) always runs the sequential order.
 
 ### Frame files
 
@@ -250,8 +311,10 @@ unreadable or incompatible values warn and select the sequential loop.
 When sequential mode was requested, a nonfixed exposure produces a note that slack
 checks are skipped, without fallback wording. The separate
 intensity-reference capture is unchanged. Trigger failures, timeouts, incomplete
-buffers and image write failures return all held buffers, save diagnostics and
-stop acquisition.
+buffers, image write failures and (pipelined) a frame out of step with its trigger
+return all held buffers, save diagnostics and stop acquisition; in the pipelined
+order the frames already exposed are checked and saved first, up to the first one
+that fails.
 
 A failed FSM DAC write (USB transfer or I2C error) is otherwise silent: the LabJack
 library only prints it and counts it in its DAC handle, which the program reads
@@ -286,6 +349,11 @@ disk; a wait for room in a full queue is part of it. A frame whose encoding or
 write failed afterwards has -1, like a frame that was never written, so the timing
 verdict is suspect. With `FRAME_FORMAT pgm` it is the time the file was written,
 as before. The CSV schema and the verdict rules are the same for both.
+In a pipelined scan `buffer_ms` and `written_ms` are the times the loop popped and
+wrote (queued) the frame, after the next trigger: up to about one frame after it
+arrived (`system_timestamp_ns` keeps the arrival). The camera timestamps and trigger times keep their meaning. A
+frame that failed the sync check keeps its `buffer_ms` (the summary's `frames`
+counts it, as it counts an incomplete buffer) and has `written_ms` -1.
 Older acquisitions retain their schema 1 CSV (or have no timing CSV); no reader
 depends on these diagnostics. Failure to write diagnostic files only warns.
 
@@ -365,18 +433,37 @@ the number of latch commands sent for it. `clock_offset_ms` and
 no check uses; `clock_drift_bounded` (after `clock_drift_ppm`; `null` without a
 mapping) says whether the two windows allow a drift inside the bounds.
 Its first key, `rules_version`, is the version of the verdict rules that wrote it
-(`frame_timing_rules_version` in `include/frame_timing.h`; 3 since B429, 2 Dec
+(`frame_timing_rules_version` in `include/frame_timing.h`; 4 since B425, December
+2026: the pipelined overlap order, the keys below and the trigger-spacing rule,
+which only a pipelined scan can fail; 3 from B429, 2 Dec
 2026: the interval mapping above with each frame's own uncertainty, and the keys
 `attempts` and `clock_drift_bounded`; 2 from 29 Oct 2026: the latch and spacing
 rules of that day and the `dac_*` keys, with one uncertainty for every frame, the
 larger half-window, around the midpoint line). Summaries without it were
 written under version 1 (before those rules), and a reader can re-check older ones:
 `read_frame_timing_csv` reads `frame_timing.csv` back and `recheck_frame_timing`
-runs today's check on its rows with the summary's settings and latch windows (the
-GUI shows that verdict and never rewrites the file). Bump
-`frame_timing_rules_version` whenever `check_frame_timing`'s verdict rules change;
+runs today's check on its rows with the summary's settings, latch windows and (for
+a pipelined scan) trigger spacing (the GUI shows that verdict and never rewrites the
+file). Readers re-check only summaries below `frame_timing_rules_recheck_below`
+(3): no program before rules 4 ran a pipelined scan, so a rules-3 summary's verdict
+is today's. Bump `frame_timing_rules_version` whenever `check_frame_timing`'s
+verdict rules change, and raise `frame_timing_rules_recheck_below` to it when the
+change can alter the verdict of a scan an older program could record;
 the header is copied byte-identical into the GUI repository (its
 `tools/check_frame_timing_sync.sh` compares them).
+Rules 4's keys (after `margin_us`): `pipelined` (true when the scan ran in the
+pipelined order), `trigger_spacing_ms` (the camera frame period it kept from each
+trigger call's return to the next call's start; `null` when not pipelined) and
+`pipeline_fallback_reason` (why an overlap scan ran in order: `camera reports no
+SensorReadoutTime or ResultingFrameRate`, `camera frame period 6.306 ms is below
+12.000 ms`, ...; `null` otherwise); after `overlap_violations`,
+`trigger_spacing_violations`: pipelined triggers that started less than
+`trigger_spacing_ms` (less 0.002 ms for the CSV's 1 us rounding,
+`frame_trigger_spacing_tolerance_ms`) after the previous call returned, each
+counted against the previous frame that arrived; after `dac_write_failed`,
+`sync_lost_at_image`: the frame that failed the live sync check (`null`: none). Either
+makes the timing suspect. A re-check keeps the recorded `sync_lost_at_image`, which
+the CSV cannot show.
 The JSON also records `requested_mode` (from `FSM_OVERLAP`), `mode` (actually run),
 `fallback_reason` (`null` without a fallback), `settle_ms` (`null` with
 `settle_ms_min`/`settle_ms_max` for an FSM schedule), `exposure_us` (`null`

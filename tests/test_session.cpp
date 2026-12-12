@@ -781,6 +781,10 @@ static void failedRun(Scratch& scratch, const string& identity)
             rows[0].settle_ms == 2 && rows[1].settle_ms == 3, "probe lost per-frame settles");
     require(contents(probe + "/frame_timing_summary.json").find(fsm_schedule_sequential_reason) != string::npos,
             "probe did not force sequential capture");
+    // A schedule never pipelines, and the camera's frame period is not read for it (B425).
+    require(contents(probe + "/frame_timing_summary.json").find("\"pipelined\": false,\n  \"trigger_spacing_ms\": null,\n"
+                                                                "  \"pipeline_fallback_reason\": null,") != string::npos,
+            "an FSM schedule run has pipeline keys");
     child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
     require(child.wait() == 0, "failed RUN poisoned the session"); child.cleaned(); outputs(valid, 3);
 }
@@ -1645,6 +1649,18 @@ static void jxlFrames(Scratch& scratch, const string& identity, const string& de
         command = run(folder, 4); command.insert(command.end(), {"--FRAME_FORMAT", "jxl", "--FSM_OVERLAP", "1", "--AMPLI_REF", "1"});
         child.send(command); writerFigures(child, done(child, 0, 4), 2, folder); // bytes: the frames, not the reference.
         outputs(folder, 4, 32, true, CV_8UC1, {}, true);
+        // The Fake camera has no SensorReadoutTime or ResultingFrameRate: overlap keeps the in-order loop (B425).
+        const string pipeline_reason = "camera reports no SensorReadoutTime or ResultingFrameRate";
+        require(contents(folder + "/frame_timing_summary.json").find(
+                    "\"mode\": \"overlap\"") != string::npos &&
+                contents(folder + "/frame_timing_summary.json").find(
+                    "\"pipelined\": false,\n  \"trigger_spacing_ms\": null,\n  \"pipeline_fallback_reason\": \"" +
+                    pipeline_reason + "\",") != string::npos &&
+                contents(folder + "/frame_timing_summary.json").find("\"sync_lost_at_image\": null,") != string::npos,
+                "the Fake camera's overlap run is not an in-order run with its pipeline fallback reason");
+        require(contents(child.log).find("Frame loop pipelined=0 (" + pipeline_reason +
+                                         ") sensor_readout_us=na resulting_frame_rate_hz=na\n") != string::npos,
+                "no Frame loop pipelined=0 line in the session log");
         require(!imread(folder + "/Intensite_ref.pgm", IMREAD_UNCHANGED).empty(), "the intensity reference is not a PGM");
         child.send({"QUIT"}); child.reply("BYE"); child.expectEof();
         require(child.wait() == 0, "JPEG XL session failed"); child.cleaned();

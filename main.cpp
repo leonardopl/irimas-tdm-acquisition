@@ -1208,6 +1208,21 @@ static bool ReadFixedExposure(ArvCamera* camera, double& exposure_us, bool overl
     return true;
 }
 
+// A float node of the camera, read only: NaN when the camera has no such node or it cannot be read.
+static double ReadFloatNode(ArvCamera* camera, const char* name)
+{
+    ArvDevice* device = arv_camera_get_device(camera);
+    if (!arv_device_get_feature(device, name))
+        return std::numeric_limits<double>::quiet_NaN();
+    GError* error = NULL;
+    const double value = arv_device_get_float_feature_value(device, name, &error);
+    if (error) {
+        g_error_free(error);
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return value;
+}
+
 // PIXEL_FORMAT (RunConfig accepts these three names) as the code a camera buffer carries; 0 for another name.
 static ArvPixelFormat RequestedPixelFormat(const string& name)
 {
@@ -1551,6 +1566,14 @@ struct AcquisitionFrameIO {
         if (clock.valid && !clock.drift_bounded) // The verdict is the check's: this does not set suspect.
             cerr << "Warning: camera clock drift outside " << frame_clock_drift_min_ppm << ".."
                  << frame_clock_drift_max_ppm << " ppm; exposure starts mapped between the two latches only" << endl;
+        // A frame that failed the live sync check of a pipelined scan (frame_sync_error): nothing from it on was
+        // saved. Its reason is recomputed from the rows, with the row of the next trigger call when it was made.
+        for (std::size_t j = 1; j < rows.size() && output_error.empty(); ++j)
+            if (rows[j].sync_lost) {
+                output_error = frame_sync_message(j, frame_sync_error(rows[j - 1], rows[j], frame_sync_next(rows, j)));
+                output_failed = true;
+                cerr << output_error << endl;
+            }
         // Preserve the first scan failure; a taken timing name fails an otherwise completed run.
         if (!success && output_error.empty()) output_error = hologram_incomplete;
         auto timing_output = [&](const string& name, const char* label, const string& text) {
@@ -1587,10 +1610,34 @@ bool AcquireImages(ArvCamera* camera, Ljack_DAC *DAC_tiptilt,
         options.overlap = false;
     // An auto exposure's current value is printed but cannot support a slack check.
     options.exposure_us = fixed_exposure ? exposure_us : std::numeric_limits<double>::quiet_NaN();
+    // Pipelined overlap (B425) when the camera's frame period, read once now that the exposure and ROI are set, is
+    // from 12 ms to 1 s (frame_trigger_spacing_ms); else the in-order overlap loop. No camera node is written.
+    double sensor_readout_us = std::numeric_limits<double>::quiet_NaN();
+    double resulting_frame_rate_hz = std::numeric_limits<double>::quiet_NaN();
+    const bool overlap_loop = options.overlap && options.frame_settle_ms.empty();
+    options.trigger_spacing_ms = std::numeric_limits<double>::quiet_NaN();
+    options.pipeline_fallback_reason.clear();
+    if (overlap_loop) {
+        sensor_readout_us = ReadFloatNode(camera, "SensorReadoutTime");
+        resulting_frame_rate_hz = ReadFloatNode(camera, "ResultingFrameRate");
+        options.trigger_spacing_ms = frame_trigger_spacing_ms(sensor_readout_us, resulting_frame_rate_hz,
+                                                              options.pipeline_fallback_reason);
+    }
     // An FSM schedule runs sequentially (run_frame_loop): say so here too.
-    cout << "Frame loop mode=" << (options.overlap && options.frame_settle_ms.empty() ? "overlap" : "sequential")
+    cout << "Frame loop mode=" << (overlap_loop ? "overlap" : "sequential")
          << " margin_us=" << options.margin_us << " exposure_us=" << frame_timing_number(exposure_us, "unavailable")
          << (fixed_exposure ? "" : " (not fixed)") << endl;
+    if (overlap_loop) {
+        const string nodes =
+            " sensor_readout_us=" + (std::isfinite(sensor_readout_us) ? format("%.0f", sensor_readout_us) : string("na")) +
+            " resulting_frame_rate_hz=" +
+            (std::isfinite(resulting_frame_rate_hz) ? format("%.4f", resulting_frame_rate_hz) : string("na"));
+        if (std::isfinite(options.trigger_spacing_ms))
+            cout << "Frame loop pipelined=1 trigger_spacing_ms=" << format("%.3f", options.trigger_spacing_ms) << nodes
+                 << endl;
+        else
+            cout << "Frame loop pipelined=0 (" << options.pipeline_fallback_reason << ")" << nodes << endl;
+    }
 
     ArvStream* stream = StartAcquisition(camera);
     if (!stream)
