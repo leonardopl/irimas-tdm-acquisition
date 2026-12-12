@@ -119,4 +119,20 @@ $(OBJDIR) $(BINDIR):
 clean:
 	rm -f $(OBJDIR)/*.o $(TARGET) $(TEST_TARGET) $(CONFIG_TEST_TARGET) $(FRAME_LOOP_TEST_TARGET) $(CAMERA_DISCOVERY_TEST_TARGET) $(ACQUISITION_PROTOCOL_TEST_TARGET) $(SESSION_TEST_TARGET) $(RUN_FOLDER_TEST_TARGET) $(FRAME_WRITER_TEST_TARGET)
 
-.PHONY: all clean test test-argument-keys fermat-fixture
+GUI_DIR ?= $(if $(IRIMAS_GUI_DIR),$(IRIMAS_GUI_DIR),../qwlsi-gui)
+
+check-shared:
+	@if [ ! -x "$(GUI_DIR)/tools/check_scan_sync.sh" ] || [ ! -x "$(GUI_DIR)/tools/check_frame_timing_sync.sh" ]; then \
+		if [ "$(SHARED_REQUIRED)" = "1" ]; then \
+			echo "error: qwlsi-gui sync scripts not found under $(GUI_DIR) (SHARED_REQUIRED=1)" >&2; \
+			exit 1; \
+		fi; \
+		echo "SKIP: shared-copy check (no sibling qwlsi-gui at $(GUI_DIR))"; \
+		exit 0; \
+	fi; \
+	rc=0; \
+	SHARED_REQUIRED="$(SHARED_REQUIRED)" "$(GUI_DIR)/tools/check_scan_sync.sh" "$(CURDIR)" || rc=1; \
+	SHARED_REQUIRED="$(SHARED_REQUIRED)" "$(GUI_DIR)/tools/check_frame_timing_sync.sh" "$(CURDIR)" || rc=1; \
+	exit $$rc
+
+.PHONY: all clean test test-argument-keys fermat-fixture check-shared
