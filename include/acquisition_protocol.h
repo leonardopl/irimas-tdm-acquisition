@@ -2,6 +2,8 @@
 
 // Shared acquisition program line protocol. C++11, header-only; no camera, GUI or platform dependencies.
 #include <cmath>
+#include <locale>
+#include <sstream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -9,8 +11,9 @@
 
 namespace acquisition_protocol {
 
-constexpr int session_protocol_version = 4; // 4: scan commands about the limits' middle (B430); 3: FRAME_JXL_EFFORT and the DONE writer fields (B419); 2: FRAME_FORMAT (B408)
-constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=4";
+constexpr int session_protocol_version = 5; // 5: FERMAT_SHIFT, FERMAT_TURN_DEG and FERMAT_STRIDE (B255)
+// 4: scan commands about the limits' middle (B430); 3: FRAME_JXL_EFFORT and the DONE writer fields (B419); 2: FRAME_FORMAT (B408)
+constexpr char session_protocol_marker[] = "TDM_SESSION_PROTOCOL=5";
 
 enum class KeyScope { LaunchOnly, Connection, Run };
 enum class ArgumentOrigin { Launch, Run };
@@ -37,6 +40,9 @@ inline const std::vector<ArgumentKey>& argumentKeys()
         {"SCAN_PATTERN", KeyScope::Run, "scan pattern name"},
         {"NB_CIRCLES_ANNULAR", KeyScope::Run, "number of circles for ANNULAR"},
         {"SCAN_SEED", KeyScope::Run, "optional unsigned seed for RANDOM_POLAR"},
+        {"FERMAT_SHIFT", KeyScope::Run, "FERMAT only, command line only: radial shift in index steps, [0, 1) (default 0)"},
+        {"FERMAT_TURN_DEG", KeyScope::Run, "FERMAT only, command line only: rotation in degrees, [0, 360) (default 0)"},
+        {"FERMAT_STRIDE", KeyScope::Run, "FERMAT only, command line only: golden-angle multiplier, integer 1..1000 (default 1)"},
         {"VXMIN", KeyScope::Run, "pupil edge, mirror X voltage, low side"},
         {"VXMAX", KeyScope::Run, "pupil edge, mirror X voltage, high side"},
         {"VYMIN", KeyScope::Run, "pupil edge, mirror Y voltage, low side"},
@@ -59,6 +65,44 @@ inline const std::vector<ArgumentKey>& argumentKeys()
         {"AMPLI_REF", KeyScope::Run, "1 also records Intensite_ref.pgm (except with FSM_SCHEDULE)"}
     };
     return keys;
+}
+
+struct FermatPattern {
+    double shift, turn_deg;
+    int stride;
+    FermatPattern(double s = 0, double t = 0, int n = 1) : shift(s), turn_deg(t), stride(n) {}
+    bool none() const { return shift == 0 && turn_deg == 0 && stride == 1; }
+};
+
+inline bool fermatPatternValid(double shift, double turn_deg, int stride)
+{
+    return std::isfinite(shift) && shift >= 0 && shift < 1 &&
+           std::isfinite(turn_deg) && turn_deg >= 0 && turn_deg < 360 && stride >= 1 && stride <= 1000;
+}
+
+// The same decimal words in a RUN and in the recorded config. Return the offending key, or an empty string.
+inline std::string parseFermatPattern(const std::string& shift, const std::string& turn,
+                                      const std::string& stride, FermatPattern& out)
+{
+    const auto decimal = [](const std::string& word, double& value) {
+        std::istringstream input(word);
+        input.imbue(std::locale::classic());
+        return word.find_first_not_of("0123456789.+-eE") == std::string::npos &&
+               (input >> std::noskipws >> value) && input.eof();
+    };
+    FermatPattern p;
+    if (!decimal(shift, p.shift) || !fermatPatternValid(p.shift, 0, 1)) return "FERMAT_SHIFT";
+    if (!decimal(turn, p.turn_deg) || !fermatPatternValid(0, p.turn_deg, 1)) return "FERMAT_TURN_DEG";
+    if (stride.empty()) return "FERMAT_STRIDE";
+    p.stride = 0;
+    for (char c : stride) {
+        if (c < '0' || c > '9') return "FERMAT_STRIDE";
+        p.stride = 10 * p.stride + (c - '0');
+        if (p.stride > 1000) return "FERMAT_STRIDE";
+    }
+    if (!fermatPatternValid(p.shift, p.turn_deg, p.stride)) return "FERMAT_STRIDE";
+    out = p;
+    return {};
 }
 
 // How VXMIN..VYMAX and NA_COND_LIM become mirror commands: command = centre + factor x normalized, normalized in

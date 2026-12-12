@@ -431,13 +431,65 @@ static void noWriterFigures(const acquisition_protocol::Reply& reply)
         require(!reply.values.count(key), string("DONE without a JPEG XL writer has ") + key);
 }
 
+static void fermatRuns(Scratch& scratch, const string& identity)
+{
+    const string folder = scratch.directory("fermat"), config = scratch.config + "/acquisition.conf";
+    const string original = contents(config);
+    put(config, original + "FERMAT_SHIFT 0.25\nFERMAT_TURN_DEG 22\nFERMAT_STRIDE 7\n");
+    put(folder + "/i000.pgm", "untouched");
+    Child child(scratch, "fermat", launch(identity));
+    child.reply("HELLO");
+    for (auto args : vector<vector<string>>{{"--FERMAT_SHIFT", "1"}, {"--FERMAT_STRIDE", "3.0"},
+            {"--FERMAT_TURN_DEG", "0x1p1"}, {"--FERMAT_SHIFT", "0.5", "--FSM_SCHEDULE", "unused"},
+            {"--SCAN_PATTERN", "UNIFORM3D", "--FERMAT_STRIDE", "2"}}) {
+        auto command = run(folder, 400);
+        command.insert(command.end(), args.begin(), args.end());
+        child.send(command);
+        require(child.reply("ERROR").values.at("message").find("nothing moved") != string::npos &&
+                files(folder) == set<string>{"i000.pgm"} && contents(folder + "/i000.pgm") == "untouched" &&
+                contents(child.audit).empty(), "invalid FERMAT RUN touched files or hardware");
+    }
+    for (int stride : {1, 3, 0}) {
+        auto command = run(folder, 400);
+        if (stride) command.insert(command.end(), {"--FERMAT_SHIFT", "0.500000", "--FERMAT_TURN_DEG", "137.507764",
+                                                    "--FERMAT_STRIDE", to_string(stride)});
+        child.send(command);
+        // 400 frames take longer than the ordinary short-run reply timeout on the Fake camera.
+        child.readMore(45000);
+        done(child, 0, 400);
+        const string suffix = stride == 3 ? "_band1of3_stride3" : stride == 1 ? "_band1of3" : "";
+        istringstream fixture(contents("tests/fixtures/fermat_rings_rig_400" + suffix + ".csv"));
+        istringstream recorded(contents(folder + "/fsm_frame_commands.csv"));
+        string expected, actual;
+        for (int i = 0; i <= 400; ++i) {
+            require(getline(fixture, expected) && getline(recorded, actual), "short FERMAT table");
+            // Compare through normalized Y. The simulated camera uses different voltage limits.
+            for (int col = 0; col < 2; ++col) {
+                expected.erase(expected.rfind(','));
+                actual.erase(actual.rfind(','));
+            }
+            require(expected == actual, "FERMAT RUN table differs at row " + to_string(i));
+        }
+    }
+    auto unturned = run(folder, 3);
+    unturned.insert(unturned.end(), {"--SCAN_PATTERN", "ROSACE", "--FERMAT_SHIFT", "0",
+                                     "--FERMAT_TURN_DEG", "0.0", "--FERMAT_STRIDE", "1"});
+    child.send(unturned);
+    done(child, 0, 3);
+    child.send({"QUIT"});
+    child.reply("BYE");
+    require(child.wait() == 0, "FERMAT session failed");
+    child.cleaned();
+    put(config, original);
+}
+
 static void protocolRuns(Scratch& scratch, const string& identity, double expected_exposure_us)
 {
     const string first = scratch.directory("first run µ"), second = scratch.directory("second"), third = scratch.directory("third");
     put(first + "/sentinel", "keep until RUN");
     Child child(scratch, "protocol", launch(identity));
     const auto hello = child.reply("HELLO");
-    require(hello.values.at("protocol") == "4" && hello.values.at("camera") == identity &&
+    require(hello.values.at("protocol") == "5" && hello.values.at("camera") == identity &&
             hello.values.at("roi") == "32,0,0" && hello.values.at("format") == "Mono8", "incorrect HELLO");
     const double exposure_us = stod(hello.values.at("exposure_us"));
     require(std::isfinite(exposure_us) && exposure_us > 0 && exposure_us == expected_exposure_us,
@@ -561,7 +613,7 @@ static void randomPolarStops(Scratch& scratch, const string& identity)
     string error;
     int checks = 0;
     require(!build_scan_frame_commands("RANDOM_POLAR", 64, Var2D{8, 8}, 3,
-                -1, 1, -1, 1, 1, 42, commands, error, [&]() { return ++checks == 8; }) &&
+                -1, 1, -1, 1, 1, 42, 0, 0, 1, commands, error, [&]() { return ++checks == 8; }) &&
             checks == 8 && commands.empty() && error.find("stopped") != string::npos,
             "RANDOM_POLAR retry loop ignored the stop predicate");
 
@@ -769,7 +821,8 @@ static void failedRun(Scratch& scratch, const string& identity)
     const string schedule_text = "vx_v,vy_v,settle_ms,label\n0.2,0.1,2,first\n-0.2,-0.1,3,second\n";
     put(schedule, schedule_text);
     auto command = run(probe);
-    command.insert(command.end(), {"--FSM_SCHEDULE", schedule, "--FSM_OVERLAP", "1", "--AMPLI_REF", "1"});
+    command.insert(command.end(), {"--FSM_SCHEDULE", schedule, "--FSM_OVERLAP", "1", "--AMPLI_REF", "1",
+                                   "--FERMAT_SHIFT", "0.000000", "--FERMAT_TURN_DEG", "0", "--FERMAT_STRIDE", "1"});
     child.send(command); done(child, 0, 2);
     require(contents(probe + "/fsm_schedule.csv") == schedule_text, "session probe changed the schedule copy");
     require((files(probe) == set<string>{"fsm_schedule.csv", "fsm_frame_commands.csv", "frame_timing.csv",
@@ -1981,6 +2034,7 @@ int main()
         arv_shutdown();
         startupCases(scratch, identity, device_id);
         protocolRuns(scratch, identity, exposure_us);
+        fermatRuns(scratch, identity);
         deferredRunConfig(scratch, identity);
         randomPolarStops(scratch, identity);
         scanCentreRuns(scratch, identity);

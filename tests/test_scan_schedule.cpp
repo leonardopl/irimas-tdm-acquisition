@@ -22,7 +22,7 @@ void check_pattern(const std::string& pattern, int frame_count)
     std::string error;
     const bool ok = build_scan_frame_commands(
         pattern, frame_count, Var2D{256, 256}, 3,
-        -3.0, 5.0, -4.0, 2.0, 0.6, 12345,
+        -3.0, 5.0, -4.0, 2.0, 0.6, 12345, 0, 0, 1,
         commands, error);
     assert(ok);
     assert(error.empty());
@@ -122,29 +122,79 @@ void check_fermat_rings(int frames)
     assert(cv < 0.05);
 }
 
-std::vector<ScanFrameCommand> fermat_rig_commands(Var2D dim = Var2D{146, 146})
+using acquisition_protocol::FermatPattern;
+
+void check_fermat_band(int frames, FermatPattern p)
+{
+    const double pi = std::acos(-1.0), golden = pi * (3 - std::sqrt(5.0));
+    std::vector<float2D> base(frames), band(frames);
+    scan_fermat(10, frames, base, Var2D{146, 146}, 0, 0, p.stride);
+    scan_fermat(10, frames, band, Var2D{146, 146}, p.shift, p.turn_deg, p.stride);
+    std::vector<bool> seen(frames);
+    for (int i = 0; i < frames - 1; ++i) {
+        const double r = std::hypot(double(base[i].x), double(base[i].y));
+        const int k = std::lround(frames * r * r / 100);
+        assert(k > 0 && k < frames && !seen[k]);
+        seen[k] = true;
+        const double radius = 10 * std::sqrt((k + p.shift) / frames);
+        const double angle = double(k) * p.stride * golden + p.turn_deg * pi / 180;
+        assert(radius < 10);
+        assert(std::hypot(double(band[i].x), double(band[i].y)) <= 10 + 1e-6);
+        assert(std::abs(band[i].x - radius * std::cos(angle)) < 1e-6);
+        assert(std::abs(band[i].y - radius * std::sin(angle)) < 1e-6);
+    }
+    assert(band.back().x == 0 && band.back().y == 0);
+    if (frames == 400 && p.stride == 1 && p.shift == 0.5) {
+        assert(std::abs(band[0].x + 1.903082) < 1e-5 && std::abs(band[0].y - 1.324115) < 1e-5);
+        assert(std::abs(band[398].x + 9.591184) < 1e-5 && std::abs(band[398].y + 1.770367) < 1e-5);
+    }
+    if (frames == 400 && p.stride == 1 && p.shift == 0.833333)
+        assert(std::abs(band[0].x - 0.512776) < 1e-5 && std::abs(band[0].y + 2.279341) < 1e-5);
+}
+
+// Before rounding RUN words or replacing point zero by the centre, deal a single spiral out to the bands.
+void check_interleaving(int m, int bands)
+{
+    const double pi = std::acos(-1.0), golden = pi * (3 - std::sqrt(5.0));
+    for (int j = 0; j < bands; ++j) {
+        const double shift = (j + 0.5) / bands, turn = std::fmod(j * golden, 2 * pi);
+        for (int k = 0; k < m; ++k) {
+            const int index = k * bands + j;
+            const double radius = std::sqrt((k + shift) / m);
+            const double angle = std::fmod(double(k) * bands * golden, 2 * pi) + turn;
+            const double full = std::sqrt((index + 0.5) / (m * bands));
+            assert(std::abs(radius * std::cos(angle) - full * std::cos(index * golden)) < 1e-9);
+            assert(std::abs(radius * std::sin(angle) - full * std::sin(index * golden)) < 1e-9);
+        }
+    }
+}
+
+std::vector<ScanFrameCommand> fermat_rig_commands(Var2D dim = Var2D{146, 146}, FermatPattern p = {})
 {
     std::vector<ScanFrameCommand> commands;
     std::string error;
     const bool ok = build_scan_frame_commands(
         "FERMAT", 400, dim, 4,
-        -3.7759, 3.9288, -2.7571, 2.5481, 0.978, 1, commands, error);
+        -3.7759, 3.9288, -2.7571, 2.5481, 0.978, 1, p.shift, p.turn_deg, p.stride, commands, error);
     assert(ok && error.empty());
     return commands;
 }
 
-void check_fermat_rig_fixture()
+const FermatPattern patterns[] = {{}, {0.5, 137.507764}, {0.5, 137.507764, 3}};
+
+void check_fermat_rig_fixture(const std::string& path, FermatPattern p)
 {
-    const std::vector<ScanFrameCommand> commands = fermat_rig_commands();
-    const std::vector<ScanFrameCommand> large_grid = fermat_rig_commands(Var2D{2048, 2048});
-    const std::vector<ScanFrameCommand> repeated = fermat_rig_commands();
+    const auto commands = fermat_rig_commands(Var2D{146, 146}, p);
+    const auto large_grid = fermat_rig_commands(Var2D{2048, 2048}, p);
+    const auto repeated = fermat_rig_commands(Var2D{146, 146}, p);
     const double maximum = maximum_scan_command_step_volts(commands);
     const double p95 = scan_command_step_volts_quantile(commands, 0.95);
     std::printf("FERMAT rig 400 steps: max %.9f V, p95 %.9f V\n", maximum, p95);
-    assert(maximum <= 0.9);
-    assert(default_fsm_settle_ms(commands) == 10);
+    if (p.none()) assert(maximum <= 0.9);
+    assert(default_fsm_settle_ms(commands) == (p.stride == 3 ? 100 : 10));
+    assert(commands[0].normalized_scan_x == 0 && commands[0].normalized_scan_y == 0);
 
-    std::ifstream fixture("tests/fixtures/fermat_rings_rig_400.csv");
+    std::ifstream fixture(path);
     assert(fixture.is_open());
     std::string line;
     assert(std::getline(fixture, line));
@@ -196,7 +246,7 @@ void check_limits_middle()
     }
     std::vector<ScanFrameCommand> half;
     std::string error;
-    assert(build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, vxmin, vxmax, vymin, vymax, 0.489, 1,
+    assert(build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, vxmin, vxmax, vymin, vymax, 0.489, 1, 0, 0, 1,
                                      half, error));
     assert(half.size() == commands.size());
     assert(std::abs(half[0].command_vx_v - commands[0].command_vx_v) <= 1e-12);
@@ -209,14 +259,14 @@ void check_limits_middle()
     }
     // An axis whose limits are not a range is refused, as a schedule's are; equal limits hold that axis at them.
     std::vector<ScanFrameCommand> refused(1);
-    assert(!build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, 4.0, -4.0, vymin, vymax, 0.978, 1,
+    assert(!build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, 4.0, -4.0, vymin, vymax, 0.978, 1, 0, 0, 1,
                                       refused, error));
     assert(refused.empty() && error.find("VXMIN..VXMAX (4..-4 V) is not a range") != std::string::npos);
-    assert(!build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, vxmin, vxmax, 2.0, -2.0, 0.978, 1,
+    assert(!build_scan_frame_commands("FERMAT", 400, Var2D{146, 146}, 4, vxmin, vxmax, 2.0, -2.0, 0.978, 1, 0, 0, 1,
                                       refused, error));
     assert(refused.empty() && error.find("VYMIN..VYMAX (2..-2 V) is not a range") != std::string::npos);
     std::vector<ScanFrameCommand> fixed_x;
-    assert(build_scan_frame_commands("FERMAT", 40, Var2D{146, 146}, 4, 1.5, 1.5, vymin, vymax, 0.978, 1,
+    assert(build_scan_frame_commands("FERMAT", 40, Var2D{146, 146}, 4, 1.5, 1.5, vymin, vymax, 0.978, 1, 0, 0, 1,
                                      fixed_x, error));
     for (const ScanFrameCommand& command : fixed_x)
         assert(command.command_vx_v == 1.5);
@@ -366,7 +416,7 @@ void check_fsm_schedule()
                        "normalized_scan_y,command_vx_v,command_vy_v");
     assert(lines[1].compare(0, 6, "1,0,0,") == 0 && lines[4].compare(0, 6, "1,3,3,") == 0);
     std::vector<ScanFrameCommand> scan;
-    assert(build_scan_frame_commands("STAR", 4, Var2D{256, 256}, 3, kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, 1,
+    assert(build_scan_frame_commands("STAR", 4, Var2D{256, 256}, 3, kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, 1, 0, 0, 1,
                                      scan, error));
     assert(!scan_frame_commands_csv(scan, text, error, true));
     // Verbatim copy and filesystem failure checks moved to test_session and test_run_folder.
@@ -377,22 +427,23 @@ void check_fsm_schedule()
 int main(int argc, char* argv[])
 {
     if (argc > 1) {
-        if (argc != 3 || std::string(argv[1]) != "--write-fermat-fixture") {
-            std::fprintf(stderr, "Usage: %s [--write-fermat-fixture PATH]\n", argv[0]);
+        if (argc != 5 || std::string(argv[1]) != "--write-fermat-fixture") {
+            std::fprintf(stderr, "Usage: %s [--write-fermat-fixture BASE ROTATED STRIDED]\n", argv[0]);
             return 1;
         }
-        std::string error, text;
-        if (!scan_frame_commands_csv(fermat_rig_commands(), text, error)) {
-            std::fprintf(stderr, "%s\n", error.c_str());
-            return 1;
-        }
-        // Repository fixture generation intentionally replaces the requested path.
-        std::ofstream out(argv[2], std::ios::binary | std::ios::trunc);
-        out << text;
-        out.close();
-        if (!out.good()) {
-            std::fprintf(stderr, "Cannot write fixture %s\n", argv[2]);
-            return 1;
+        for (int i = 0; i < 3; ++i) {
+            std::string error, text;
+            if (!scan_frame_commands_csv(fermat_rig_commands(Var2D{146, 146}, patterns[i]), text, error)) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 1;
+            }
+            std::ofstream out(argv[i + 2], std::ios::binary | std::ios::trunc);
+            out << text;
+            out.close();
+            if (!out.good()) {
+                std::fprintf(stderr, "Cannot write fixture %s\n", argv[i + 2]);
+                return 1;
+            }
         }
         return 0;
     }
@@ -400,7 +451,19 @@ int main(int argc, char* argv[])
     for (int frames : {2, 3, 4, 7, 40, 128, 400, 800})
         check_fermat_rings(frames);
     check_limits_middle();
-    check_fermat_rig_fixture();
+    for (int frames : {2, 3, 25, 50, 400})
+        for (int stride : {1, 3, 5, 17, 1000})
+            for (FermatPattern p : {FermatPattern(0.166667, 0), FermatPattern(0.5, 137.507764),
+                                    FermatPattern(0.833333, 275.015528), FermatPattern(0.999999, 359.999999)}) {
+                p.stride = stride;
+                check_fermat_band(frames, p);
+            }
+    check_interleaving(50, 5);
+    check_interleaving(400, 3);
+    check_interleaving(25, 17);
+    check_fermat_rig_fixture("tests/fixtures/fermat_rings_rig_400.csv", patterns[0]);
+    check_fermat_rig_fixture("tests/fixtures/fermat_rings_rig_400_band1of3.csv", patterns[1]);
+    check_fermat_rig_fixture("tests/fixtures/fermat_rings_rig_400_band1of3_stride3.csv", patterns[2]);
     const char* patterns[] = {
         "ROSACE", "FERMAT", "ARCHIMEDE", "ANNULAR",
         "UNIFORM3D", "RANDOM_POLAR", "STAR"
@@ -413,28 +476,36 @@ int main(int argc, char* argv[])
 
     std::vector<ScanFrameCommand> commands;
     std::string error;
+    const auto builds = [&](const char* name, FermatPattern p) {
+        return build_scan_frame_commands(name, 400, Var2D{146, 146}, 4, -3, 3, -2, 2, 0.8, 1,
+                                         p.shift, p.turn_deg, p.stride, commands, error);
+    };
+    for (FermatPattern p : std::vector<FermatPattern>{{-0.1}, {1}, {NAN}, {0, 360}, {0, -1}, {0, 0, 0}, {0, 0, 1001}})
+        assert(!builds("FERMAT", p) && !error.empty() && commands.empty());
+    for (FermatPattern p : std::vector<FermatPattern>{{0.5}, {0, 1}, {0, 0, 2}})
+        assert(!builds("UNIFORM3D", p) && !error.empty() && commands.empty());
     assert(build_scan_frame_commands(
         "UNIFORM3D", 400, Var2D{146, 146}, 4,
-        -3.4, 3.4, -2.5, 2.5, 0.8, 1, commands, error));
+        -3.4, 3.4, -2.5, 2.5, 0.8, 1, 0, 0, 1, commands, error));
     assert(std::abs(maximum_scan_command_step_volts(commands) - 0.529872) < 1e-5);
     assert(default_fsm_settle_ms(commands) == 5);
     assert(!build_scan_frame_commands(
         "UNKNOWN", 40, Var2D{256, 256}, 3,
-        -3.0, 5.0, -4.0, 2.0, 0.6, 1, commands, error));
+        -3.0, 5.0, -4.0, 2.0, 0.6, 1, 0, 0, 1, commands, error));
     assert(!build_scan_frame_commands(
         "UNIFORM3D", 36, Var2D{256, 256}, 3,
-        -3.0, 5.0, -4.0, 2.0, 0.6, 1, commands, error));
+        -3.0, 5.0, -4.0, 2.0, 0.6, 1, 0, 0, 1, commands, error));
     assert(!build_scan_frame_commands(
         "ROSACE", 1, Var2D{256, 256}, 3,
-        -3.0, 5.0, -4.0, 2.0, 0.6, 1, commands, error));
+        -3.0, 5.0, -4.0, 2.0, 0.6, 1, 0, 0, 1, commands, error));
 
     assert(build_scan_frame_commands(
         "RANDOM_POLAR", 40, Var2D{256, 256}, 3,
-        -3.0, 5.0, -4.0, 2.0, 0.6, 12345, commands, error));
+        -3.0, 5.0, -4.0, 2.0, 0.6, 12345, 0, 0, 1, commands, error));
     std::vector<ScanFrameCommand> repeated;
     assert(build_scan_frame_commands(
         "RANDOM_POLAR", 40, Var2D{256, 256}, 3,
-        -3.0, 5.0, -4.0, 2.0, 0.6, 12345, repeated, error));
+        -3.0, 5.0, -4.0, 2.0, 0.6, 12345, 0, 0, 1, repeated, error));
     for (std::size_t row = 0; row < commands.size(); ++row) {
         assert(commands[row].normalized_scan_x == repeated[row].normalized_scan_x);
         assert(commands[row].normalized_scan_y == repeated[row].normalized_scan_y);
@@ -477,13 +548,13 @@ int main(int argc, char* argv[])
     // ROSACE starts with a large jump from the centre to its first point.
     assert(build_scan_frame_commands(
         "ROSACE", 400, Var2D{146, 146}, 4,
-        kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, 1, generated_settling_commands, error));
+        kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, 1, 0, 0, 1, generated_settling_commands, error));
     assert(maximum_scan_command_step_volts(generated_settling_commands) > 1.0);
     assert(default_fsm_settle_ms(generated_settling_commands) == 100);
     // At the fixture limits, FERMAT 200 reaches about 1.26 V per step.
     assert(build_scan_frame_commands(
         "FERMAT", 200, Var2D{146, 146}, 4,
-        kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, 1, generated_settling_commands, error));
+        kVxmin, kVxmax, kVymin, kVymax, kNaCondLim, 1, 0, 0, 1, generated_settling_commands, error));
     assert(maximum_scan_command_step_volts(generated_settling_commands) > 1.0);
     assert(default_fsm_settle_ms(generated_settling_commands) == 100);
 

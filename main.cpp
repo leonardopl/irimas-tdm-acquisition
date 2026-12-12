@@ -161,6 +161,8 @@ struct RunConfig {
     int dimROI = 0, offsetROI_X = 0, offsetROI_Y = 0, bytes_per_pixel = 1, cv_type = CV_8UC1, NXMAX = 0;
     string pixel_format_str, fsm_schedule_path, fsm_schedule_text;
     bool fsm_schedule = false;
+    acquisition_protocol::FermatPattern fermat;
+    bool argument_error = false;
     vector<FsmScheduleRow> fsm_schedule_rows;
     Var2D holo_dim;
     size_t MAX_IMAGES = 0;
@@ -240,6 +242,25 @@ struct RunConfig {
         fsm_schedule_path = fsm_schedule_arg == args.end() ? string() : fsm_schedule_arg->second;
         if (!fsm_schedule_path.empty()) cout << "FSM_SCHEDULE=" << fsm_schedule_path << " (from args)" << endl;
         fsm_schedule = !fsm_schedule_path.empty();
+        // Run records in a copied config must never turn a subsequent scan.
+        const string scan_pattern_str = get_string("SCAN_PATTERN", manip_config_path, args);
+        const auto shift = args.find("FERMAT_SHIFT"), turn = args.find("FERMAT_TURN_DEG"), stride = args.find("FERMAT_STRIDE");
+        const string bad = acquisition_protocol::parseFermatPattern(
+            shift == args.end() ? "0" : shift->second, turn == args.end() ? "0" : turn->second,
+            stride == args.end() ? "1" : stride->second, fermat);
+        if (!bad.empty() || (!fermat.none() && (fsm_schedule || scan_pattern_str != "FERMAT"))) {
+            argument_error = true;
+            error = (!bad.empty() ? "Invalid " + bad : "Non-default FERMAT parameters require FERMAT without FSM_SCHEDULE")
+                  + "; nothing moved";
+            return false;
+        }
+        if (!fermat.none()) {
+            ostringstream line;
+            line.imbue(locale::classic());
+            line << fixed << setprecision(6) << "FERMAT shift = " << fermat.shift << ", turn = " << fermat.turn_deg
+                 << " deg, stride = " << fermat.stride;
+            cout << line.str() << endl;
+        }
         if (fsm_schedule)
         {
             string schedule_read_error;
@@ -325,7 +346,6 @@ struct RunConfig {
         cout << "  ####################################" << endl;
 
         // Generate one authoritative command per captured image.
-        string scan_pattern_str = get_string("SCAN_PATTERN", manip_config_path, args);
         int NbCirclesAnnular = get_val("NB_CIRCLES_ANNULAR", manip_config_path, args);
         cout << "Scan pattern = " << (fsm_schedule ? string("SCHEDULE (FSM_SCHEDULE; SCAN_PATTERN not used)")
                                                    : scan_pattern_str) << endl;
@@ -339,8 +359,8 @@ struct RunConfig {
                   fsm_schedule_rows, vxmin, vxmax, vymin, vymax, na_cond_lim, frame_commands, schedule_error)
             : build_scan_frame_commands(
                   scan_pattern_str, static_cast<int>(MAX_IMAGES), holo_dim,
-                  NbCirclesAnnular, vxmin, vxmax, vymin, vymax, na_cond_lim, random_seed, frame_commands,
-                  schedule_error, StopRequested);
+                  NbCirclesAnnular, vxmin, vxmax, vymin, vymax, na_cond_lim, random_seed,
+                  fermat.shift, fermat.turn_deg, fermat.stride, frame_commands, schedule_error, StopRequested);
         if (!commands_built)
         {
             error = "Invalid scan schedule: " + schedule_error;
@@ -484,6 +504,7 @@ struct Connection {
 };
 
 struct RunResult {
+    bool argument_error = false;
     int status;
     size_t frames;
     string error;
@@ -501,7 +522,11 @@ static RunResult runOnce(const map<string, string>& args, Connection& connection
 {
     RunConfig c;
     string error;
-    if (!c.resolve(args, error)) return RunResult(1, 0, error);
+    if (!c.resolve(args, error)) {
+        RunResult failure(1, 0, error);
+        failure.argument_error = c.argument_error;
+        return failure;
+    }
     if (session && !connection.matches(c))
         return RunResult(1, 0, "RUN ROI/format differs from the session connection; nothing cleared or moved");
     const auto wanted = args.find("CAMERA_ID");
@@ -789,6 +814,10 @@ static int RunSession(const map<string, string>& launch_args, SessionReplies& re
                 continue;
             }
             const RunResult result = runOnce(args, connection, true);
+            if (result.argument_error) {
+                replies.send("ERROR", {{"message", result.error}});
+                continue;
+            }
             const bool stopped_during_run = StopRequested();
             map<string, string> done = {{"status", to_string(acquisition_protocol::doneStatus(result.status))},
                                         {"frames", to_string(result.frames)}, {"error", result.error}};

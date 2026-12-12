@@ -101,6 +101,9 @@ bool build_scan_frame_commands(
     double vymax,
     double na_cond_lim,
     unsigned int random_seed,
+    double fermat_shift,
+    double fermat_turn_deg,
+    int fermat_stride,
     std::vector<ScanFrameCommand>& commands,
     std::string& error,
     const std::function<bool()>& stop_requested)
@@ -108,6 +111,10 @@ bool build_scan_frame_commands(
     commands.clear();
     error.clear();
 
+    if (!acquisition_protocol::fermatPatternValid(fermat_shift, fermat_turn_deg, fermat_stride))
+        return fail("invalid FERMAT shift, turn or stride", error);
+    if (pattern != "FERMAT" && !acquisition_protocol::FermatPattern(fermat_shift, fermat_turn_deg, fermat_stride).none())
+        return fail("non-default FERMAT parameters require SCAN_PATTERN FERMAT", error);
     const bool supported = pattern == "ROSACE" || pattern == "FERMAT"
         || pattern == "ARCHIMEDE" || pattern == "ANNULAR"
         || pattern == "UNIFORM3D" || pattern == "RANDOM_POLAR"
@@ -146,7 +153,7 @@ bool build_scan_frame_commands(
     if (pattern == "ROSACE")
         scan_rose(rho, frame_count, generated);
     else if (pattern == "FERMAT")
-        scan_fermat(rho, frame_count, generated, dimensions);
+        scan_fermat(rho, frame_count, generated, dimensions, fermat_shift, fermat_turn_deg, fermat_stride);
     else if (pattern == "ARCHIMEDE")
         scan_spiralOS(rho, frame_count, generated, 4);
     else if (pattern == "ANNULAR")

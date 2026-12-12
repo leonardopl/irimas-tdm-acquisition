@@ -27,6 +27,9 @@ bool build_scan_frame_commands(
     double vymax,
     double na_cond_lim,
     unsigned int random_seed,
+    double fermat_shift,
+    double fermat_turn_deg,
+    int fermat_stride,
     std::vector<ScanFrameCommand>& commands,
     std::string& error,
     const std::function<bool()>& stop_requested = {});

@@ -62,8 +62,10 @@ void scan_annular(float Vmax, float nb_circle, int nbHolo, std::vector<float2D> 
 }
 
 // Golden-angle Fermat points in equal-area rings from the centre.
+// Only the stride affects visiting order. Shift changes the radii and turn rotates the resulting points.
 // qwlsi-gui third_party/scan/scan_functions.cpp keeps a verbatim copy.
-void scan_fermat(double Vmax, int nbHolo, std::vector<float2D> &Vout_table, Var2D dim)
+void scan_fermat(double Vmax, int nbHolo, std::vector<float2D> &Vout_table, Var2D dim,
+                 double shift, double turn_deg, int stride)
 {
     (void)dim; // Unused: the points do not depend on a grid.
     if (nbHolo <= 0)
@@ -71,6 +73,7 @@ void scan_fermat(double Vmax, int nbHolo, std::vector<float2D> &Vout_table, Var2
 
     double const pi = std::acos(-1.0);
     double const golden = pi * (3.0 - std::sqrt(5.0));
+    double const turn = turn_deg * pi / 180.0;
     int const ring_count = std::max(1,
         static_cast<int>(std::lround(std::sqrt((nbHolo - 1) / pi))));
     struct Point {
@@ -79,11 +82,11 @@ void scan_fermat(double Vmax, int nbHolo, std::vector<float2D> &Vout_table, Var2
     };
     std::vector<std::vector<Point> > rings(ring_count);
     for (int k = 1; k < nbHolo; ++k) {
-        double const radius = Vmax * std::sqrt(static_cast<double>(k) / nbHolo);
-        double const angle = std::fmod(k * golden, 2.0 * pi);
+        double const radius = Vmax * std::sqrt((k + shift) / nbHolo);
+        double const angle = std::fmod(static_cast<double>(k) * stride * golden, 2.0 * pi);
         int const ring = std::min(ring_count - 1,
             static_cast<int>((static_cast<long long>(ring_count) * k) / nbHolo));
-        rings[ring].push_back({k, angle, radius * std::cos(angle), radius * std::sin(angle), 0.0});
+        rings[ring].push_back({k, angle, radius * std::cos(angle + turn), radius * std::sin(angle + turn), 0.0});
     }
 
     int output = 0;

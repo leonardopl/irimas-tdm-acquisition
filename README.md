@@ -126,6 +126,9 @@ Acquisition parameters in `acquisition.conf` (or legacy `config_manip.txt`):
 | FRAME_FORMAT | `jxl` (default, also when absent): the frames are written as lossless JPEG XL, `iNNN.jxl` (see "Frame files"). `pgm`: uncompressed `iNNN.pgm`, written inside the frame loop as before. Other values are errors, refused before the folder is cleared; so is the key given without a value (`--FRAME_FORMAT ""`, a config line with the key alone): only an absent key means the default. |
 | FRAME_JXL_EFFORT | JPEG XL effort of the `jxl` frames, both lossless: `2` (default, also when absent) smaller files, `1` faster encoding and larger files. Any other value, the key given without a value included, is the error `FRAME_JXL_EFFORT must be 1 or 2`, refused before the folder is cleared; it is checked with `FRAME_FORMAT pgm` too, where it is unused. |
 | SCAN_SEED | Optional unsigned seed used to reproduce RANDOM_POLAR schedules |
+| FERMAT_SHIFT | RUN or one-shot argument only. Radial shift in index steps, `0 <= shift < 1` (default 0). |
+| FERMAT_TURN_DEG | RUN or one-shot argument only. Turn about the scan centre in degrees, `0 <= turn < 360` (default 0). |
+| FERMAT_STRIDE | RUN or one-shot argument only. Golden-angle multiplier, unsigned decimal integer from 1 to 1000 (default 1). |
 | FSM_SCHEDULE | Command line only (`--FSM_SCHEDULE path`, the GUI's one-shot probe field): an FSM schedule (below) that replaces the scan pattern and NB_HOLO for that run. A key in acquisition.conf is ignored. |
 
 ## Scan Patterns
@@ -142,7 +145,24 @@ Acquisition parameters in `acquisition.conf` (or legacy `config_manip.txt`):
 
 Since 2026-10-29, FERMAT uses unsnapped spiral points with no grid and walks
 equal-area rings from the centre outwards, alternating direction in each ring.
-The commands are the same at every wavelength, independent of NXMAX.
+The base pattern is independent of wavelength and NXMAX. Session protocol 5
+adds per-run FERMAT bands. Frame 0 stays at the scan centre. For every other
+point k in 1 through N−1, the normalized radius is
+`10 sqrt((k + shift) / N)` and the angle is `k × stride × golden + turn`.
+Ring traversal uses the unturned strided angles. Only N and stride change
+the order. In the GUI, rotated bands step by one golden angle, strided bands
+by B golden angles for B wavelengths. Each uses the shift `(j + 0.5) / B`
+and turn `j × 137.50776405003785°` modulo 360, with j starting at zero by
+ascending wavelength. The GUI sends both decimals to six places.
+
+The acquisition program ignores the three keys in configuration files.
+Shift and turn accept complete decimal words with a decimal point or exponent allowed.
+A non-default pattern requires `SCAN_PATTERN FERMAT` and is incompatible
+with `--FSM_SCHEDULE`. Invalid arguments return `ERROR` in a session before
+clearing files or moving the mirror. Auto settle uses the actual commands.
+At the limits below the rotated 400-frame band 1/3 takes 10 ms and the
+strided one takes 100 ms. Keep its recorded table for replay.
+
 Recorded `fsm_frame_commands.csv` files keep older datasets correct by retaining
 their original coordinates and voltages. Since session protocol 4 the scan is
 NA_COND_LIM of the limits about their middle; before, the limits' box was scaled
@@ -152,8 +172,10 @@ The cross-repository fixture `tests/fixtures/fermat_rings_rig_400.csv` records
 400 frames at VXMIN=-3.7759, VXMAX=3.9288, VYMIN=-2.7571, VYMAX=2.5481 and
 NA_COND_LIM=0.978, including the centre frame, written by the protocol 4 builder
 (scan about the limits' middle). Regenerate it from the repository
-root with `make fermat-fixture`; the hardware-free scan-schedule test checks
-coordinates and voltages against it within 1e-9.
+root with `make fermat-fixture`. This also writes the band 1/3 fixtures
+`fermat_rings_rig_400_band1of3.csv` and `fermat_rings_rig_400_band1of3_stride3.csv`
+(shift 0.500000, turn 137.507764 degrees, stride 1 and 3 respectively).
+The scan-schedule test checks all three within 1e-9.
 
 Before capture, the program writes `fsm_frame_commands.csv` beside the images.
 It contains one row per image (`i000` is the centre) and is the authoritative
@@ -598,15 +620,16 @@ Configuration files and `--KEY VALUE` overrides resolve as for the CLI. For exam
 `--CHEMIN_CONFIG dir` remains optional. `--CAMERA_ID` accepts a serial number or
 Aravis device id; without it, exactly one discovered camera is required. Session
 mode never reads stdin for a camera choice. The program configures ROI, format
-and software triggering once, then sends `HELLO protocol=4 camera=... serial=...
+and software triggering once, then sends `HELLO protocol=5 camera=... serial=...
 model=... vendor=... roi=1024,0,0 format=Mono8 exposure_us=...`, or `ERROR message=...` and exits
 nonzero on startup failure. `exposure_us` reads the configured camera's current
 exposure in microseconds with 17 significant digits, as in the EXPOSURE reply;
 if this read fails, HELLO is still sent with `exposure_us=nan`.
 Startup does not clear an acquisition folder or move
 the mirror. Human-readable diagnostics go to stderr; stdout contains only protocol replies.
-The binary embeds `TDM_SESSION_PROTOCOL=4` for detection without launching hardware
-(4 since the scan is NA_COND_LIM of the limits about their middle; 3 since `FRAME_JXL_EFFORT` and the `DONE` writer
+The binary embeds `TDM_SESSION_PROTOCOL=5` for detection without launching hardware
+(5 adds FERMAT bands, so the GUI requires rebuilding both programs together and refuses a protocol-4 binary,
+4 since the scan is NA_COND_LIM of the limits about their middle; 3 since `FRAME_JXL_EFFORT` and the `DONE` writer
 fields; 2 since `FRAME_FORMAT`; 1 before: a client that passes `FRAME_JXL_EFFORT` refuses a binary that embeds only 2,
 and one that passes `FRAME_FORMAT` a binary that embeds only 1).
 

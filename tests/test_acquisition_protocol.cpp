@@ -102,9 +102,20 @@ static void scanMaps()
 int main()
 {
     arguments();
-    assert(session_protocol_version == 4);
-    assert(std::string(session_protocol_marker) == "TDM_SESSION_PROTOCOL=4");
+    assert(session_protocol_version == 5);
+    assert(std::string(session_protocol_marker) == "TDM_SESSION_PROTOCOL=5");
     scanMaps();
+    assert(fermatPatternValid(0, 0, 1) && fermatPatternValid(0.999999, 359.999999, 1000));
+    assert(!fermatPatternValid(NAN, 1, 1) && !fermatPatternValid(0, INFINITY, 1));
+    FermatPattern pattern;
+    assert(parseFermatPattern(".5", "1.37507764e2", "3", pattern).empty());
+    assert(pattern.shift == 0.5 && pattern.turn_deg == 137.507764 && pattern.stride == 3);
+    for (auto bad : {"", " 0", "1 ", "nan", "inf", "0x1p-1", "0,2", "0.5junk", "-1", "1e309"}) {
+        assert(parseFermatPattern(bad, "0", "1", pattern) == "FERMAT_SHIFT");
+        assert(parseFermatPattern("0", bad, "1", pattern) == "FERMAT_TURN_DEG");
+    }
+    for (auto bad : {"", "+1", "-1", "0", "2.0", "2e0", "3x", "1001", "1234567890123456789"})
+        assert(parseFermatPattern("0", "0", bad, pattern) == "FERMAT_STRIDE");
     const std::vector<std::string> words = {"plain", "two words", "quote\"here", "back\\slash", "", "µλ波長", "a\tb", "="};
     std::string error;
     std::vector<std::string> parsed;
