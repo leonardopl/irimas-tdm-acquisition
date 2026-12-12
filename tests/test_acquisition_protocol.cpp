@@ -110,7 +110,7 @@ int main()
     FermatPattern pattern;
     assert(parseFermatPattern(".5", "1.37507764e2", "3", pattern).empty());
     assert(pattern.shift == 0.5 && pattern.turn_deg == 137.507764 && pattern.stride == 3);
-    for (auto bad : {"", " 0", "1 ", "nan", "inf", "0x1p-1", "0,2", "0.5junk", "-1", "1e309"}) {
+    for (auto bad : {"", " 0", "1 ", "nan", "inf", "0x1p-1", "0,2", "0.5junk", "-0", "-0.0", "-1", "1e309"}) {
         assert(parseFermatPattern(bad, "0", "1", pattern) == "FERMAT_SHIFT");
         assert(parseFermatPattern("0", bad, "1", pattern) == "FERMAT_TURN_DEG");
     }

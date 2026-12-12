@@ -85,6 +85,7 @@ inline std::string parseFermatPattern(const std::string& shift, const std::strin
                                       const std::string& stride, FermatPattern& out)
 {
     const auto decimal = [](const std::string& word, double& value) {
+        if (word.empty() || word[0] == '-') return false;
         std::istringstream input(word);
         input.imbue(std::locale::classic());
         return word.find_first_not_of("0123456789.+-eE") == std::string::npos &&
