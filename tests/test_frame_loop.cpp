@@ -892,6 +892,37 @@ void check_wide_latch_replay()
     assert(summary.suspect && summary.unsettled_frames == 1 && summary.unsettled_images == std::vector<std::size_t>{100});
 }
 
+// B425 T7: real 450 nm pipelined rig scan of 12 Dec 2026 16:54:21 (overlap, pipelined, trigger_spacing_ms 12.374,
+// settle 5 ms, exposure 7412 us, margin 500 us), unmodified CSV and latch windows from the B425 rig check (c3-n2).
+void check_pipelined_replay()
+{
+    const char* path = "tests/fixtures/frame_timing_20261212_165421_450nm_pipelined.csv";
+    const FrameClockLatch first = recorded_latch(198090793054701ULL, 0.792121, 0.958095);
+    const FrameClockLatch last = recorded_latch(198097541948376ULL, 6749.543498, 6749.754681);
+    std::vector<FrameTiming> recorded;
+    int settle = -1;
+    std::string error;
+    assert(read_frame_timing_csv(path, recorded, settle, error) && error.empty());
+    assert(settle == 5 && recorded.size() == 400);
+    auto rows = recorded;
+    FrameTimingSummary summary = recheck_frame_timing(rows, true, settle, 7412, 500, first, last, 12.374);
+    assert(summary.clock.valid && summary.clock.drift_bounded && summary.pipelined);
+    assert(!summary.suspect && !summary.latch_uncertain && !summary.timestamp_meaning_suspect && summary.frames == 400);
+    assert(!summary.trigger_spacing_violations && !summary.overlap_violations && !summary.negative_slack_frames &&
+           !summary.unsettled_frames && summary.spacing_dev_max_ms <= 0.5);
+    assert(contains(frame_timing_summary_line(summary), " latch=ok verdict=ok"));
+    // Trigger 200 moved 1 ms below trigger_spacing_ms: 1 trigger spacing violation, suspect.
+    rows = recorded;
+    rows[200].trigger_start_ms = rows[199].trigger_done_ms + 11.374;
+    summary = recheck_frame_timing(rows, true, settle, 7412, 500, first, last, 12.374);
+    assert(summary.suspect && summary.trigger_spacing_violations == 1);
+    // DAC write 100 ending 7 ms late: 1 unsettled frame, suspect.
+    rows = recorded;
+    rows[100].dac_done_ms += 7.0;
+    summary = recheck_frame_timing(rows, true, settle, 7412, 500, first, last, 12.374);
+    assert(summary.suspect && summary.unsettled_frames == 1);
+}
+
 void check_real_timing_replays()
 {
     // Unmodified schema-2 CSVs and latch windows from frame_timing_summary.json in:
@@ -1985,6 +2016,7 @@ int main()
     check_dac_summary();
     check_timing();
     check_rules_4();
+    check_pipelined_replay();
     // B425: the pipelined overlap loop.
     check_trigger_spacing();
     for (std::size_t count : {0, 1, 2, 5})
