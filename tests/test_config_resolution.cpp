@@ -284,6 +284,22 @@ void check_derived_nxmax(const string& dir)
     assert(resolve_quietly(path, {{"NXMAX", "74"}}, error, printed) == 74);
     assert(printed == "NXMAX=74 (from args)\n");
 
+    // Explicit NXMAX retains atof and the intermediate float even without optics.
+    for (const auto& entry : map<string, int>{{"79.999999", 80}, {"73.9junk", 73}, {"abc", 0}, {"42", 42}}) {
+        write_config(path, "NXMAX " + entry.first + "\n");
+        assert(resolve_quietly(path, {}, error, printed) == entry.second);
+        write_config(path, "NXMAX 99\n");
+        assert(resolve_quietly(path, {{"NXMAX", entry.first}}, error, printed) == entry.second);
+    }
+    write_config(path, optics + lambda + dim);
+    assert(resolve_quietly(path, {{"DIM_ROI", "1"}}) == 1);
+    assert(resolve_quietly(path, {{"NA", "1e308"}}) == 1024);
+    // Parsed schema-3 wavelength rounds up at the 42.5-bin boundary.
+    write_config(path, "CONFIG_SCHEMA 3\nCROP_NA 0.5413552989130435\nLAMBDA 4.500000e-07\n"
+                       "TPCAM 3.45e-6\nRF 0.5\nF_OBJ 0.002\nF_TUBE 0.2\nDIM_ROI 2048\n");
+    assert(resolve_quietly(path) == 43);
+    assert(resolve_quietly(path, {{"NXMAX", "42"}}) == 42);
+
     // A missing or non-positive input stops the run with the reason.
     struct Refusal {
         const char* config;

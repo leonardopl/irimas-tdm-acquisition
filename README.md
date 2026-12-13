@@ -171,11 +171,13 @@ about 0 V (the GUI still replays such runs).
 The cross-repository fixture `tests/fixtures/fermat_rings_rig_400.csv` records
 400 frames at VXMIN=-3.7759, VXMAX=3.9288, VYMIN=-2.7571, VYMAX=2.5481 and
 NA_COND_LIM=0.978, including the centre frame, written by the protocol 4 builder
-(scan about the limits' middle). Regenerate it from the repository
-root with `make fermat-fixture`. This also writes the band 1/3 fixtures
+(scan about the limits' middle). Run `make fermat-fixture` to regenerate temporary files
+and compare all three byte for byte, including the band 1/3 fixtures
 `fermat_rings_rig_400_band1of3.csv` and `fermat_rings_rig_400_band1of3_stride3.csv`
 (shift 0.500000, turn 137.507764 degrees, stride 1 and 3 respectively).
-The scan-schedule test checks all three within 1e-9.
+The scan-schedule test checks all three within 1e-9. These paths and the five timing
+CSVs link into `third_party/irimas-core`. Regenerate deliberately in the canonical
+core repository following its README. Never write through the links.
 
 Before capture, the program writes `fsm_frame_commands.csv` beside the images.
 It contains one row per image (`i000` is the centre) and is the authoritative
@@ -309,9 +311,7 @@ uncompressed `pgmh` box with the exact header OpenCV writes for that frame as PG
 (`P5\n<width> <height>\n255\n`, or `65535` for 16 bits). This is the layout of the
 frame archives of the qwlsi-gui application, which reads these files directly; its
 `--restore-frames` gives back, byte for byte, the PGM that `FRAME_FORMAT pgm`
-writes. `include/frame_jxl.h` holds the encoder and a small decoder and is copied
-byte-identical into the qwlsi-gui repository (its `tools/check_frame_timing_sync.sh`
-compares them): change both together.
+writes. `include/frame_jxl.h` forwards to the shared encoder and decoder in irimas-core.
 
 A JPEG XL frame's modification time (and access time) is the wall-clock time the
 frame left the camera buffer, taken in the frame loop before any wait on a full
@@ -470,9 +470,8 @@ file). Readers re-check only summaries below `frame_timing_rules_recheck_below`
 (3): no program before rules 4 ran a pipelined scan, so a rules-3 summary's verdict
 is today's. Bump `frame_timing_rules_version` whenever `check_frame_timing`'s
 verdict rules change, and raise `frame_timing_rules_recheck_below` to it when the
-change can alter the verdict of a scan an older program could record;
-the header is copied byte-identical into the GUI repository (its
-`tools/check_frame_timing_sync.sh` compares them).
+change can alter the verdict of a scan an older program could record.
+The timing header is maintained in irimas-core.
 Rules 4's keys (after `margin_us`): `pipelined` (true when the scan ran in the
 pipelined order), `trigger_spacing_ms` (the camera frame period it kept from each
 trigger call's return to the next call's start; `null` when not pipelined) and
@@ -634,7 +633,14 @@ fields; 2 since `FRAME_FORMAT`; 1 before: a client that passes `FRAME_JXL_EFFORT
 and one that passes `FRAME_FORMAT` a binary that embeds only 1).
 
 The shared header `include/acquisition_protocol.h` (namespace `acquisition_protocol`)
-defines the acquisition program line protocol.
+forwards to the line protocol in the full-history `third_party/irimas-core` subtree.
+HELLO includes optional `core_version=1` and help prints `IRIMAS_CORE_VERSION=1`.
+These are diagnostic. Protocol 5 is still required. No file format changes.
+
+Run `make test-irimas-core` locally. Import the same reviewed core tag in all
+three consumers with `git subtree pull --prefix=third_party/irimas-core "$C" core-v2`
+for a future release. Run `make check-shared SHARED_REQUIRED=1 GUI_DIR=/path/to/qwlsi-gui`
+to compare complete trees, headers and fixture links.
 
 Commands and replies are newline-terminated UTF-8 byte strings. A nonempty word
 without spaces, tabs, quotes or backslashes is bare; otherwise use double quotes,

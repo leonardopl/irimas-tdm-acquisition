@@ -1,4 +1,5 @@
 #include "functions.h"
+#include "irimas_optics.h"
 #include "acquisition_protocol.h"
 #include <tiffio.h>
 #include <dirent.h>
@@ -132,16 +133,17 @@ bool resolve_nxmax(const string& file_path, const map<string, string>& overrides
         return false;
     if (dim != std::floor(dim) || dim > INT_MAX)
         return fail("DIM_ROI is not a whole number of pixels");
-    // The GUI's qwlsi_geometry::pupilRadiusBins with manip's Gt, in the same order of operations, so that both
-    // programs derive the same NXMAX; clamped before the int conversion (same result).
-    const double gt = (f_tube / f_obj) / rf;
-    const double pitch = tpcam / gt;
+    const double gt = irimas_optics::totalMagnification(f_tube, f_obj, rf);
+    const double pitch = irimas_optics::samplePitchMetres(tpcam, gt);
     if (!(pitch > 0) || !std::isfinite(pitch))
         return fail("the hologram pitch TPCAM / Gt is not a positive finite number");
     const int dim_roi = static_cast<int>(dim);
-    const double bins = std::round(crop_na / lambda * pitch * dim_roi);
-    const int half = dim_roi / 2;
-    nxmax = std::max(1, bins < half ? static_cast<int>(bins) : half);
+    // Acquisition historically accepts a one-pixel ROI and saturates on product overflow.
+    const double raw = irimas_optics::unroundedPupilRadiusBins(crop_na, lambda, pitch, dim_roi);
+    if (dim_roi == 1 || !std::isfinite(raw))
+        nxmax = std::max(1, dim_roi / 2);
+    else
+        nxmax = irimas_optics::pupilRadiusBins(crop_na, lambda, pitch, dim_roi, dim_roi);
 
     ostringstream line;
     line << setprecision(9) << "NXMAX not set: derived " << nxmax << " = round("

@@ -44,6 +44,7 @@ using namespace std;
 #include <iomanip>
 
 #include "acquisition_protocol.h"
+#include "irimas_core_version.h"
 #include <atomic>
 #include <memory>
 #include <functional>
@@ -785,6 +786,7 @@ static int RunSession(const map<string, string>& launch_args, SessionReplies& re
     exposure_value << setprecision(17) << (exposure_error ? numeric_limits<double>::quiet_NaN() : exposure_us);
     if (exposure_error) g_error_free(exposure_error);
     replies.send("HELLO", {{"protocol", to_string(acquisition_protocol::session_protocol_version)}, {"camera", connection.identity.identity},
+                 {"core_version", to_string(irimas_core::version)},
                  {"serial", connection.identity.serial}, {"model", connection.identity.model},
                  {"vendor", connection.identity.vendor},
                  {"roi", to_string(connection.width) + "," + to_string(connection.x) + "," + to_string(connection.y)},
@@ -862,6 +864,7 @@ static void PrintUsage()
         cout << "  --" << key.name << " [" << scope << "] " << key.meaning << '\n';
     }
     cout << "\nExit codes: 0 ok / help; 1 refused or stopped; 2 usage error; 255 failure.\n";
+    cout << "IRIMAS_CORE_VERSION=" << irimas_core::version << '\n';
 }
 
 int main(int argc, char* argv[])

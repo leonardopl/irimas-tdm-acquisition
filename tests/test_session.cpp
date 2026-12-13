@@ -267,6 +267,7 @@ static void argumentSafety(Scratch& scratch)
         Child child(scratch, "help-" + to_string(index++), words);
         const string output = stdoutText(child);
         require(child.wait() == 0 && output.find("Usage") != string::npos, "help did not exit 0 with usage");
+        require(output.find("\nIRIMAS_CORE_VERSION=1\n") != string::npos, "missing core version");
         for (const auto& key : acquisition_protocol::argumentKeys())
             require(output.find(std::string("--") + key.name) != string::npos, "help omitted a table key");
         require(output.find("Reading paths") == string::npos && contents(child.log).empty(), "help read configuration");
@@ -489,7 +490,8 @@ static void protocolRuns(Scratch& scratch, const string& identity, double expect
     put(first + "/sentinel", "keep until RUN");
     Child child(scratch, "protocol", launch(identity));
     const auto hello = child.reply("HELLO");
-    require(hello.values.at("protocol") == "5" && hello.values.at("camera") == identity &&
+    require(hello.values.at("protocol") == "5" && hello.values.at("core_version") == "1" &&
+            hello.values.at("camera") == identity &&
             hello.values.at("roi") == "32,0,0" && hello.values.at("format") == "Mono8", "incorrect HELLO");
     const double exposure_us = stod(hello.values.at("exposure_us"));
     require(std::isfinite(exposure_us) && exposure_us > 0 && exposure_us == expected_exposure_us,
