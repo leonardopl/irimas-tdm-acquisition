@@ -1,6 +1,9 @@
 #include "scan_schedule.h"
 #include "acquisition_protocol.h"
 
+#include "fsm_settle.h"
+#include "irimas_optics.h"
+#include <utility>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -14,24 +17,8 @@
 
 namespace {
 
-const double kNormalizedLimit = 10.0;
+const double kNormalizedLimit = irimas_optics::kNormalizedFullScale;
 const double kCommandLimit = 10.0;
-// qwlsi-gui B185 / B228: B185 (2026-10-28), 5 ms matched 300 ms on UNIFORM3D (p95 0.40-0.46 V, max 0.73 V);
-// FERMAT needed 10 ms for mean position (5 ms left ~5 % of jumps >= 1 V). B228 (rig 2026-11-08): small-step
-// UNIFORM3D / ring FERMAT repeated much better at 5/10 ms (f_nc 0.07-0.09, settled floor 0.013); random jumps
-// <= 5.9 V did not at 5-70 ms (f_nc 0.35-0.48 at 10 ms), but did at 100 ms (f_nc <= 0.03). At pupil limits
-// VX -3.81..3.94 V, VY -2.77..2.62 V, ring FERMAT 400 max is 0.85/0.88 V at NA_COND_LIM 0.965/1; UNIFORM3D 200 max
-// is 0.98 V at 1. The 1.0 V limit keeps them at 10 ms with margin for recalibrated limits (0.80-1.0 V extrapolates
-// from smooth-scan controls). UNIFORM3D 400 stays at 5 ms; ROSACE / ANNULAR / STAR, FERMAT below ~375 and UNIFORM3D
-// below 200 frames use 100 ms, as does the unmeasured (0, 8 V) intensity-reference move.
-// Same tiers as qwlsi-gui include/fsm_settle.h.
-const double kSmallStepLimitVolts = 0.75;          // largest step
-const double kSmallTypicalStepLimitVolts = 0.5;    // 95th percentile of the steps
-const double kTypicalStepFraction = 0.95;
-const double kSettleStepLimitVolts = 1.0;
-const int kSmallStepSettleMilliseconds = 5;
-const int kSettleMilliseconds = 10;
-const int kConservativeSettleMilliseconds = 100;
 
 int uniform3d_generated_count(int frame_count)
 {
@@ -261,24 +248,14 @@ double scan_command_step_volts_quantile(
     for (std::size_t row = 1; row < commands.size(); ++row)
         steps.push_back(std::hypot(commands[row].command_vx_v - commands[row - 1].command_vx_v,
                                    commands[row].command_vy_v - commands[row - 1].command_vy_v));
-    if (steps.empty())
-        return 0.0;
-    // nearest rank: the step below which `fraction` of the steps lie
-    const double rank = std::min(std::max(std::ceil(fraction * steps.size()), 1.0), double(steps.size()));
-    const std::size_t index = std::size_t(rank) - 1;
-    std::nth_element(steps.begin(), steps.begin() + index, steps.end());
-    return steps[index];
+    return fsm_settle::stepQuantile(std::move(steps), fraction);
 }
 
 int default_fsm_settle_ms(const std::vector<ScanFrameCommand>& commands)
 {
-    if (commands.empty())
-        return kConservativeSettleMilliseconds;
     const double step = maximum_scan_command_step_volts(commands);
-    const double typical = scan_command_step_volts_quantile(commands, kTypicalStepFraction);
-    return step <= kSmallStepLimitVolts && typical <= kSmallTypicalStepLimitVolts ? kSmallStepSettleMilliseconds
-        : step <= kSettleStepLimitVolts ? kSettleMilliseconds
-        : kConservativeSettleMilliseconds;
+    const double typical = scan_command_step_volts_quantile(commands, fsm_settle::kTypicalQuantile);
+    return fsm_settle::scanPlanMs(commands.size(), step, typical);
 }
 
 namespace {

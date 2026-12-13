@@ -34,7 +34,7 @@ def read_keys(source):
 
 def main():
     root = pathlib.Path(__file__).resolve().parent.parent
-    header = without_comments((root / "include/acquisition_protocol.h").read_text())
+    header = without_comments((root / "third_party/irimas-core/include/acquisition_protocol.h").read_text())
     names = re.findall(r'\{\s*"([A-Z][A-Z0-9_]*)"\s*,\s*KeyScope::', header)
     table = set(names)
     if not table or len(names) != len(table):

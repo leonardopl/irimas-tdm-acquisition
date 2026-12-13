@@ -511,6 +511,12 @@ int main(int argc, char* argv[])
         assert(commands[row].normalized_scan_y == repeated[row].normalized_scan_y);
     }
 
+    for (int count : {0, 1, 2}) {
+        const std::vector<ScanFrameCommand> still(count);
+        assert(maximum_scan_command_step_volts(still) == 0);
+        assert(scan_command_step_volts_quantile(still, 0.95) == 0);
+        assert(default_fsm_settle_ms(still) == (count ? 5 : 100));
+    }
     std::vector<ScanFrameCommand> settling_commands(3);
     settling_commands[0].command_vx_v = 0.0;
     settling_commands[0].command_vy_v = 0.0;
@@ -527,6 +533,13 @@ int main(int argc, char* argv[])
         mostly_small[row].command_vx_v = mostly_small[row - 1].command_vx_v + (row + 1 < mostly_small.size() ? 0.4 : 0.74);
     assert(std::abs(scan_command_step_volts_quantile(mostly_small, 0.95) - 0.4) < 1e-12);
     assert(default_fsm_settle_ms(mostly_small) == 5);
+    for (std::size_t row = 3; row < mostly_small.size(); ++row)
+        mostly_small[row].command_vx_v += 0.34;
+    assert(std::abs(scan_command_step_volts_quantile(mostly_small, 0.95) - 0.74) < 1e-12);
+    assert(default_fsm_settle_ms(mostly_small) == 10);
+    for (int fraction : {-1, 0, 1, 2})
+        assert(std::abs(scan_command_step_volts_quantile(mostly_small, fraction)
+                        - (fraction <= 0 ? 0.4 : 0.74)) < 1e-12);
     assert(scan_command_step_volts_quantile(std::vector<ScanFrameCommand>(), 0.95) == 0.0);
     settling_commands[2].command_vx_v = 1.2;    // 0.9 V
     assert(default_fsm_settle_ms(settling_commands) == 10);
